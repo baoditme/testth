@@ -1,0 +1,495 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+
+-- ================= CẤU HÌNH =================
+local CONFIG = {
+	TARGET_NAME = env.TargetName or "Alino4kaPressF",
+	REQUIRED_TOOL = env.RequiredTool or "couch",
+	START_DELAY = tonumber(env.StartDelay) or 3,
+	FRONT_DIST = 6,
+	GRAB_MIN = 0.5,
+	GRAB_MAX = 1.0,
+	JITTER_Y = 2.4,
+	SEAT_SHOW_TIME = 0.15,
+	VOID_SHOW_TIME = 0.20,
+	RESPAWN_DELAY = 1.5,
+	FORCE_KILL_TIMEOUT = 0.8,
+}
+-- ============================================
+
+local lp = Players.LocalPlayer
+local toolQuery = string.lower((CONFIG.REQUIRED_TOOL or ""):gsub("^%s*(.-)%s*$", "%1"))
+
+local function findLocalTool()
+	if toolQuery == "" then return nil, false end
+	local char = lp.Character
+	if char then
+		for _, inst in ipairs(char:GetChildren()) do
+			if inst:IsA("Tool") and string.find(string.lower(inst.Name), toolQuery, 1, true) then
+				return inst, true
+			end
+		end
+	end
+	local bp = lp:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, inst in ipairs(bp:GetChildren()) do
+			if inst:IsA("Tool") and string.find(string.lower(inst.Name), toolQuery, 1, true) then
+				return inst, false
+			end
+		end
+	end
+	return nil, false
+end
+
+local sourceTool, isEquipped = findLocalTool()
+if not sourceTool then return end
+
+if type(env._PullRealUnload) == "function" then pcall(env._PullRealUnload) end
+if type(env._PullRealFlingUnload) == "function" then pcall(env._PullRealFlingUnload) end
+
+local query = string.lower((CONFIG.TARGET_NAME or ""):gsub("^@+", ""):gsub("^%s*(.-)%s*$", "%1"))
+local renderConn, steppedConn
+local unloaded = false
+local targetPlr = nil
+local attachedChar = nil
+local couchFolder, couchSeat, fakeGripWeld, fakeSeatWeld
+local activeTracks = {}
+local savedCollide = {}
+
+local function getRoot(char)
+	if not char then return nil end
+	return char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart or char:FindFirstChildWhichIsA("BasePart")
+end
+
+local function rand(a, b) return a + math.random() * (b - a) end
+
+local function getVoidY()
+	local fpdh = Workspace.FallenPartsDestroyHeight
+	if type(fpdh) == "number" and fpdh == fpdh and fpdh < -50 and fpdh > -50000 then
+		return fpdh
+	end
+	return -500
+end
+
+local function isSeated(hum)
+	return hum.Sit or hum.SeatPart ~= nil or hum:GetState() == Enum.HumanoidStateType.Seated
+end
+
+local function clearFakeSeat()
+	if fakeSeatWeld then
+		fakeSeatWeld:Destroy()
+		fakeSeatWeld = nil
+	end
+end
+
+local function clearCouch()
+	clearFakeSeat()
+	if fakeGripWeld then fakeGripWeld:Destroy() fakeGripWeld = nil end
+	if couchFolder then couchFolder:Destroy() couchFolder = nil end
+	couchSeat = nil
+	for _, tr in ipairs(activeTracks) do pcall(function() tr:Stop(0) end) end
+	table.clear(activeTracks)
+	attachedChar = nil
+end
+
+local function unload()
+	if unloaded then return end
+	unloaded = true
+	clearCouch()
+	if renderConn then renderConn:Disconnect() renderConn = nil end
+	if steppedConn then steppedConn:Disconnect() steppedConn = nil end
+	for part, oldVal in pairs(savedCollide) do
+		pcall(function() part.CanCollide = oldVal end)
+	end
+	table.clear(savedCollide)
+	local myHum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+	if myHum and myHum.Sit then pcall(function() myHum.Sit = false end) end
+	if env._PullRealFlingUnload == unload then env._PullRealFlingUnload = nil end
+end
+env._PullRealFlingUnload = unload
+
+local function findTargetPlayer()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= lp then
+			if query == ""
+				or string.lower(p.Name) == query
+				or string.lower(p.DisplayName) == query
+				or string.find(string.lower(p.Name), query, 1, true)
+				or string.find(string.lower(p.DisplayName), query, 1, true) then
+				return p
+			end
+		end
+	end
+	return nil
+end
+
+targetPlr = findTargetPlayer()
+if not targetPlr then
+	unload()
+	return
+end
+
+local function captureToolAnims(tool, equipped)
+	local list, seen = {}, {}
+	local function add(id, spd)
+		if type(id) == "string" and id ~= "" and id ~= "rbxassetid://0" and not seen[id] then
+			seen[id] = true
+			table.insert(list, { id = id, speed = (spd and spd ~= 0) and spd or 1 })
+		end
+	end
+
+	if equipped and lp.Character then
+		local h = lp.Character:FindFirstChildOfClass("Humanoid")
+		local animr = h and h:FindFirstChildOfClass("Animator")
+		if animr then
+			for _, tr in ipairs(animr:GetPlayingAnimationTracks()) do
+				local a = tr.Animation
+				local p = tr.Priority
+				local n = string.lower(tr.Name)
+				if a and (p == Enum.AnimationPriority.Action
+					or p == Enum.AnimationPriority.Action2
+					or p == Enum.AnimationPriority.Action3
+					or p == Enum.AnimationPriority.Action4
+					or string.find(n, "tool", 1, true)
+					or string.find(n, toolQuery, 1, true)
+					or string.find(n, "hold", 1, true)) then
+					add(a.AnimationId, tr.Speed)
+				end
+			end
+		end
+	end
+
+	if #list == 0 then
+		for _, d in ipairs(tool:GetDescendants()) do
+			if d:IsA("Animation") then add(d.AnimationId, 1) end
+		end
+	end
+
+	if #list == 0 and lp.Character then
+		local animate = lp.Character:FindFirstChild("Animate")
+		local toolNone = animate and animate:FindFirstChild("toolnone")
+		local anim = toolNone and toolNone:FindFirstChildWhichIsA("Animation")
+		if anim then add(anim.AnimationId, 1) end
+	end
+
+	return list
+end
+
+local savedAnims = captureToolAnims(sourceTool, isEquipped)
+
+local prevArch = sourceTool.Archivable
+sourceTool.Archivable = true
+local okTpl, toolTemplate = pcall(function() return sourceTool:Clone() end)
+sourceTool.Archivable = prevArch
+if not okTpl or not toolTemplate then
+	unload()
+	return
+end
+
+local function attachCouchToTarget(tChar)
+	clearCouch()
+	local hand = tChar:FindFirstChild("RightHand") or tChar:FindFirstChild("Right Arm")
+	if not hand or not hand:IsA("BasePart") then return end
+
+	local copy = toolTemplate:Clone()
+	local gripCF = copy.Grip
+	for _, d in ipairs(copy:GetDescendants()) do
+		if d:IsA("BaseScript") or d:IsA("Sound") then
+			d:Destroy()
+		elseif d:IsA("Seat") or d:IsA("VehicleSeat") then
+			d.Disabled = false
+		end
+	end
+
+	local handle = copy:FindFirstChild("Handle") or copy:FindFirstChildWhichIsA("BasePart", true)
+	if not handle then copy:Destroy() return end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "ClientFakeCouch"
+	for _, child in ipairs(copy:GetChildren()) do
+		child.Parent = folder
+	end
+	copy:Destroy()
+	folder.Parent = tChar
+	couchFolder = folder
+
+	local connected = { [handle] = true }
+	for _, p in ipairs(handle:GetConnectedParts(true)) do
+		connected[p] = true
+	end
+
+	couchSeat = nil
+	for _, d in ipairs(folder:GetDescendants()) do
+		if d:IsA("BasePart") then
+			local isSeat = d:IsA("Seat") or d:IsA("VehicleSeat")
+			if isSeat and not couchSeat then couchSeat = d end
+			d.CanCollide = false
+			d.CanTouch = isSeat
+			d.CanQuery = false
+			d.Massless = true
+			d.Anchored = false
+			d.LocalTransparencyModifier = 0
+			if d ~= handle and not connected[d] then
+				local w = Instance.new("WeldConstraint")
+				w.Part0 = handle
+				w.Part1 = d
+				w.Parent = d
+			end
+		end
+	end
+	if not couchSeat then couchSeat = handle end
+
+	local hum = tChar:FindFirstChildOfClass("Humanoid")
+	local isR6 = hum and (hum.RigType == Enum.HumanoidRigType.R6) or false
+	local att = hand:FindFirstChild("RightGripAttachment")
+	local handGrip = (att and att:IsA("Attachment") and att.CFrame)
+		or (isR6 and (CFrame.new(0, -1, 0) * CFrame.Angles(-math.pi / 2, 0, 0))
+			or (CFrame.new(0, -0.25, 0) * CFrame.Angles(-math.pi / 2, 0, 0)))
+
+	local weld = Instance.new("Weld")
+	weld.Name = "FakeRightGrip"
+	weld.Part0 = hand
+	weld.Part1 = handle
+	weld.C0 = handGrip
+	weld.C1 = gripCF
+	weld.Parent = hand
+	fakeGripWeld = weld
+
+	if hum then
+		local animator = hum:FindFirstChildOfClass("Animator")
+		if not animator then
+			animator = Instance.new("Animator")
+			animator.Parent = hum
+		end
+
+		local animList = (#savedAnims > 0) and savedAnims or {
+			{ id = isR6 and "rbxassetid://182393478" or "rbxassetid://507768375", speed = 1 },
+		}
+		for _, info in ipairs(animList) do
+			local a = Instance.new("Animation")
+			a.AnimationId = info.id
+			local ok, tr = pcall(animator.LoadAnimation, animator, a)
+			if ok and tr then
+				tr.Priority = Enum.AnimationPriority.Action4
+				tr.Looped = true
+				tr:Play(0, 1, info.speed)
+				table.insert(activeTracks, tr)
+			end
+			a:Destroy()
+		end
+	end
+
+	attachedChar = tChar
+end
+
+local function getFrontCF(targetChar)
+	local myChar = lp.Character
+	local myRoot = getRoot(myChar)
+	if not myRoot then return nil end
+
+	local frontPos = (myRoot.CFrame * CFrame.new(0, 0, -CONFIG.FRONT_DIST)).Position
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = targetChar and { myChar, targetChar } or { myChar }
+
+	local hit = Workspace:Raycast(frontPos + Vector3.new(0, 12, 0), Vector3.new(0, -40, 0), rp)
+	if hit then
+		frontPos = Vector3.new(frontPos.X, hit.Position.Y + 3, frontPos.Z)
+	end
+
+	return CFrame.lookAt(frontPos, Vector3.new(myRoot.Position.X, frontPos.Y, myRoot.Position.Z))
+end
+
+local function forceSeatOnCouch(myRoot, myHum)
+	clearFakeSeat()
+	myHum.Sit = true
+	if couchSeat and couchSeat.Parent then
+		if couchSeat:IsA("Seat") or couchSeat:IsA("VehicleSeat") then
+			pcall(couchSeat.Sit, couchSeat, myHum)
+		end
+		local w = Instance.new("Weld")
+		w.Name = "FakeCouchSeatWeld"
+		w.Part0 = couchSeat
+		w.Part1 = myRoot
+		w.C0 = CFrame.new(0, 1.5, 0)
+		w.Parent = couchSeat
+		fakeSeatWeld = w
+	end
+end
+
+local elapsed = 0
+local phase = "FRONT_WAIT"
+local phaseTick = 0
+local hitTime = 0
+local grabTarget = rand(CONFIG.GRAB_MIN, CONFIG.GRAB_MAX)
+local dropTimer = 0
+local fallTimer = 0
+local inVoidStage = false
+local voidX, voidZ, voidY = 0, 0, -500
+local voidDropCF = CFrame.new()
+local frontCF = getFrontCF(targetPlr.Character)
+local deadChar = nil
+local respawnTimer = 0
+
+steppedConn = RunService.Stepped:Connect(function()
+	if unloaded or not targetPlr or not targetPlr.Parent then return end
+	local tChar = targetPlr.Character
+	if not tChar then return end
+	for _, d in ipairs(tChar:GetDescendants()) do
+		if d:IsA("BasePart") then
+			if not couchFolder or not d:IsDescendantOf(couchFolder) then
+				if savedCollide[d] == nil then savedCollide[d] = d.CanCollide end
+				d.CanQuery = true
+			end
+			d.CanCollide = false
+		end
+	end
+end)
+
+renderConn = RunService.RenderStepped:Connect(function(dt)
+	if unloaded or not targetPlr or not targetPlr.Parent then
+		unload()
+		return
+	end
+
+	dt = math.min(dt, 0.05)
+
+	local tChar = targetPlr.Character
+	local tRoot = getRoot(tChar)
+	local myChar = lp.Character
+	local myRoot = getRoot(myChar)
+	local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+
+	if tChar and tRoot and attachedChar ~= tChar then
+		attachCouchToTarget(tChar)
+	end
+
+	if phase == "FRONT_WAIT" then
+		elapsed += dt
+		if tChar and tRoot then
+			if not frontCF then frontCF = getFrontCF(tChar) end
+			if frontCF then
+				tRoot.AssemblyLinearVelocity = Vector3.zero
+				tRoot.AssemblyAngularVelocity = Vector3.zero
+				tChar:PivotTo(frontCF)
+			end
+		end
+		if elapsed >= CONFIG.START_DELAY then
+			phase = "JITTER"
+			hitTime = 0
+			grabTarget = rand(CONFIG.GRAB_MIN, CONFIG.GRAB_MAX)
+		end
+
+	elseif phase == "JITTER" then
+		if not myChar or not myRoot or not myHum or myHum.Health <= 0 then
+			clearFakeSeat()
+			phase = "WAIT_RESPAWN"
+			deadChar = myChar
+			respawnTimer = CONFIG.RESPAWN_DELAY
+			return
+		end
+		if not tChar or not tRoot then return end
+
+		local myPos = myRoot.Position
+		phaseTick += 1
+		local yOffset = (phaseTick % 2 == 0) and CONFIG.JITTER_Y or -CONFIG.JITTER_Y
+		local crazyRot = CFrame.Angles(rand(-math.pi, math.pi), rand(-math.pi, math.pi), rand(-math.pi, math.pi))
+
+		tRoot.AssemblyLinearVelocity = Vector3.zero
+		tRoot.AssemblyAngularVelocity = Vector3.zero
+		tChar:PivotTo(CFrame.new(myPos.X, myPos.Y + yOffset, myPos.Z) * crazyRot)
+
+		hitTime += dt
+		if hitTime >= grabTarget or (hitTime >= CONFIG.GRAB_MIN and isSeated(myHum)) then
+			phase = "SEATED_DROP"
+			dropTimer = 0
+			inVoidStage = false
+			local _, myYaw, _ = myRoot.CFrame:ToEulerAnglesYXZ()
+			tChar:PivotTo(CFrame.new(myPos) * CFrame.Angles(0, myYaw, 0))
+			voidX, voidZ, voidY = myPos.X, myPos.Z, getVoidY()
+			voidDropCF = CFrame.new(voidX, voidY + 18, voidZ) * CFrame.Angles(0, myYaw, 0)
+			forceSeatOnCouch(myRoot, myHum)
+		end
+
+	elseif phase == "SEATED_DROP" then
+		dropTimer += dt
+		if not myChar or not myChar.Parent or not myRoot or not myRoot.Parent or not myHum or myHum.Health <= 0 then
+			clearFakeSeat()
+			phase = "WAIT_RESPAWN"
+			deadChar = myChar
+			respawnTimer = CONFIG.RESPAWN_DELAY
+			return
+		end
+
+		if dropTimer < CONFIG.SEAT_SHOW_TIME then
+			myHum.Sit = true
+			return
+		end
+
+		if not inVoidStage then
+			inVoidStage = true
+			clearFakeSeat()
+		end
+
+		if tChar and tRoot then
+			tRoot.AssemblyLinearVelocity = Vector3.zero
+			tRoot.AssemblyAngularVelocity = Vector3.zero
+			tChar:PivotTo(voidDropCF)
+		end
+
+		local seatCF = (couchSeat and couchSeat.Parent) and couchSeat.CFrame or voidDropCF
+		myHum.Sit = true
+		myRoot.CFrame = seatCF * CFrame.new(0, 1.5, 0)
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+
+		if dropTimer >= CONFIG.SEAT_SHOW_TIME + CONFIG.VOID_SHOW_TIME then
+			clearFakeSeat()
+			if tChar and tRoot and frontCF then
+				tChar:PivotTo(frontCF)
+			end
+			myHum.Sit = false
+			pcall(function() myHum:ChangeState(Enum.HumanoidStateType.Freefall) end)
+			myRoot.CFrame = CFrame.new(voidX, voidY - 40, voidZ)
+			myRoot.AssemblyLinearVelocity = Vector3.new(0, -280, 0)
+			phase = "VOID_FALL"
+			fallTimer = 0
+		end
+
+	elseif phase == "VOID_FALL" then
+		fallTimer += dt
+		if not myChar or not myChar.Parent or not myRoot or not myRoot.Parent or not myHum or myHum.Health <= 0 then
+			clearFakeSeat()
+			phase = "WAIT_RESPAWN"
+			deadChar = myChar
+			respawnTimer = CONFIG.RESPAWN_DELAY
+			return
+		end
+
+		if myRoot.Position.Y > voidY - 10 then
+			myHum.Sit = false
+			myRoot.CFrame = CFrame.new(voidX, voidY - 40, voidZ)
+			myRoot.AssemblyLinearVelocity = Vector3.new(0, -280, 0)
+		end
+
+		if fallTimer >= CONFIG.FORCE_KILL_TIMEOUT and myRoot.Position.Y <= voidY - 5 then
+			myHum.Health = 0
+		end
+
+	else -- WAIT_RESPAWN
+		if myChar and myChar ~= deadChar and myRoot and myHum and myHum.Health > 0 then
+			respawnTimer -= dt
+			if respawnTimer <= 0 then
+				frontCF = getFrontCF(tChar)
+				phase = "JITTER"
+				hitTime = 0
+				grabTarget = rand(CONFIG.GRAB_MIN, CONFIG.GRAB_MAX)
+			end
+		end
+	end
+end)
