@@ -2,12 +2,19 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
 local UserService = game:GetService("UserService")
 local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env._PullRealUnload) == "function" then pcall(env._PullRealUnload) end
+if type(env._PullRealFlingUnload) == "function" then pcall(env._PullRealFlingUnload) end
 
--- ================= CẤU HÌNH =================
+local lp = Players.LocalPlayer
+
+-- ================= CẤU HÌNH MẶC ĐỊNH =================
 local CONFIG = {
 	TARGET_NAME = env.TargetName or "Alino4kaPressF",
 	REQUIRED_TOOL = env.RequiredTool or "couch",
@@ -21,43 +28,12 @@ local CONFIG = {
 	RESPAWN_DELAY = 1.5,
 	FORCE_KILL_TIMEOUT = 0.8,
 }
--- ============================================
+-- =====================================================
 
-local lp = Players.LocalPlayer
-local toolQuery = string.lower((CONFIG.REQUIRED_TOOL or ""):gsub("^%s*(.-)%s*$", "%1"))
-
-local function findLocalTool()
-	if toolQuery == "" then return nil, false end
-	local char = lp.Character
-	if char then
-		for _, inst in ipairs(char:GetChildren()) do
-			if inst:IsA("Tool") and string.find(string.lower(inst.Name), toolQuery, 1, true) then
-				return inst, true
-			end
-		end
-	end
-	local bp = lp:FindFirstChildOfClass("Backpack")
-	if bp then
-		for _, inst in ipairs(bp:GetChildren()) do
-			if inst:IsA("Tool") and string.find(string.lower(inst.Name), toolQuery, 1, true) then
-				return inst, false
-			end
-		end
-	end
-	return nil, false
-end
-
-local sourceTool, isEquipped = findLocalTool()
-if not sourceTool then return end
-
-if type(env._PullRealUnload) == "function" then pcall(env._PullRealUnload) end
-if type(env._PullRealFlingUnload) == "function" then pcall(env._PullRealFlingUnload) end
-
-local rawTarget = (CONFIG.TARGET_NAME or ""):gsub("^@+", ""):gsub("^%s*(.-)%s*$", "%1")
-local query = string.lower(rawTarget)
-
+-- Trạng thái chạy fling
+local isRunning = false
+local runId = 0
 local renderConn, steppedConn
-local unloaded = false
 local targetPlr = nil
 local offlineClone, cloneRoot = nil, nil
 local isOffline = false
@@ -101,14 +77,16 @@ local function clearCouch()
 	attachedChar = nil
 end
 
-local function unload()
-	if unloaded then return end
-	unloaded = true
+local function stopFling()
+	isRunning = false
+	runId += 1
 	clearCouch()
 	if renderConn then renderConn:Disconnect() renderConn = nil end
 	if steppedConn then steppedConn:Disconnect() steppedConn = nil end
 	if offlineClone then offlineClone:Destroy() offlineClone = nil end
 	cloneRoot = nil
+	targetPlr = nil
+	isOffline = false
 	table.clear(cloneParts)
 	for part, oldVal in pairs(savedCollide) do
 		pcall(function() part.CanCollide = oldVal end)
@@ -116,11 +94,30 @@ local function unload()
 	table.clear(savedCollide)
 	local myHum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
 	if myHum and myHum.Sit then pcall(function() myHum.Sit = false end) end
-	if env._PullRealFlingUnload == unload then env._PullRealFlingUnload = nil end
 end
-env._PullRealFlingUnload = unload
 
-local function findTargetPlayer()
+local function findLocalTool(toolQuery)
+	if toolQuery == "" then return nil, false end
+	local char = lp.Character
+	if char then
+		for _, inst in ipairs(char:GetChildren()) do
+			if inst:IsA("Tool") and string.find(string.lower(inst.Name), toolQuery, 1, true) then
+				return inst, true
+			end
+		end
+	end
+	local bp = lp:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, inst in ipairs(bp:GetChildren()) do
+			if inst:IsA("Tool") and string.find(string.lower(inst.Name), toolQuery, 1, true) then
+				return inst, false
+			end
+		end
+	end
+	return nil, false
+end
+
+local function findTargetPlayer(query)
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= lp then
 			if query == ""
@@ -135,7 +132,7 @@ local function findTargetPlayer()
 	return nil
 end
 
-local function captureToolAnims(tool, equipped)
+local function captureToolAnims(tool, equipped, toolQuery)
 	local list, seen = {}, {}
 	local function add(id, spd)
 		if type(id) == "string" and id ~= "" and id ~= "rbxassetid://0" and not seen[id] then
@@ -179,114 +176,6 @@ local function captureToolAnims(tool, equipped)
 	end
 
 	return list
-end
-
-local savedAnims = captureToolAnims(sourceTool, isEquipped)
-
-local prevArch = sourceTool.Archivable
-sourceTool.Archivable = true
-local okTpl, toolTemplate = pcall(function() return sourceTool:Clone() end)
-sourceTool.Archivable = prevArch
-if not okTpl or not toolTemplate then
-	unload()
-	return
-end
-
-local function attachCouchToTarget(tChar)
-	clearCouch()
-	local hand = tChar:FindFirstChild("RightHand") or tChar:FindFirstChild("Right Arm")
-	if not hand or not hand:IsA("BasePart") then return end
-
-	local copy = toolTemplate:Clone()
-	local gripCF = copy.Grip
-	for _, d in ipairs(copy:GetDescendants()) do
-		if d:IsA("BaseScript") or d:IsA("Sound") then
-			d:Destroy()
-		elseif d:IsA("Seat") or d:IsA("VehicleSeat") then
-			d.Disabled = false
-		end
-	end
-
-	local handle = copy:FindFirstChild("Handle") or copy:FindFirstChildWhichIsA("BasePart", true)
-	if not handle then copy:Destroy() return end
-
-	local folder = Instance.new("Folder")
-	folder.Name = "ClientFakeCouch"
-	for _, child in ipairs(copy:GetChildren()) do
-		child.Parent = folder
-	end
-	copy:Destroy()
-	folder.Parent = tChar
-	couchFolder = folder
-
-	local connected = { [handle] = true }
-	for _, p in ipairs(handle:GetConnectedParts(true)) do
-		connected[p] = true
-	end
-
-	couchSeat = nil
-	for _, d in ipairs(folder:GetDescendants()) do
-		if d:IsA("BasePart") then
-			local isSeat = d:IsA("Seat") or d:IsA("VehicleSeat")
-			if isSeat and not couchSeat then couchSeat = d end
-			d.CanCollide = false
-			d.CanTouch = isSeat
-			d.CanQuery = false
-			d.Massless = true
-			d.Anchored = false
-			d.LocalTransparencyModifier = 0
-			if d ~= handle and not connected[d] then
-				local w = Instance.new("WeldConstraint")
-				w.Part0 = handle
-				w.Part1 = d
-				w.Parent = d
-			end
-			if isOffline then table.insert(cloneParts, d) end
-		end
-	end
-	if not couchSeat then couchSeat = handle end
-
-	local hum = tChar:FindFirstChildOfClass("Humanoid")
-	local isR6 = hum and (hum.RigType == Enum.HumanoidRigType.R6) or false
-	local att = hand:FindFirstChild("RightGripAttachment")
-	local handGrip = (att and att:IsA("Attachment") and att.CFrame)
-		or (isR6 and (CFrame.new(0, -1, 0) * CFrame.Angles(-math.pi / 2, 0, 0))
-			or (CFrame.new(0, -0.25, 0) * CFrame.Angles(-math.pi / 2, 0, 0)))
-
-	local weld = Instance.new("Weld")
-	weld.Name = "FakeRightGrip"
-	weld.Part0 = hand
-	weld.Part1 = handle
-	weld.C0 = handGrip
-	weld.C1 = gripCF
-	weld.Parent = hand
-	fakeGripWeld = weld
-
-	if hum then
-		local animator = hum:FindFirstChildOfClass("Animator")
-		if not animator then
-			animator = Instance.new("Animator")
-			animator.Parent = hum
-		end
-
-		local animList = (#savedAnims > 0) and savedAnims or {
-			{ id = isR6 and "rbxassetid://182393478" or "rbxassetid://507768375", speed = 1 },
-		}
-		for _, info in ipairs(animList) do
-			local a = Instance.new("Animation")
-			a.AnimationId = info.id
-			local ok, tr = pcall(animator.LoadAnimation, animator, a)
-			if ok and tr then
-				tr.Priority = Enum.AnimationPriority.Action4
-				tr.Looped = true
-				tr:Play(0, 1, info.speed)
-				table.insert(activeTracks, tr)
-			end
-			a:Destroy()
-		end
-	end
-
-	attachedChar = tChar
 end
 
 local function buildOfflineRig(username)
@@ -394,215 +283,706 @@ local function forceSeatOnCouch(myRoot, myHum)
 	end
 end
 
-task.spawn(function()
-	targetPlr = findTargetPlayer()
-	if not targetPlr then
-		isOffline = true
-		offlineClone = buildOfflineRig(rawTarget)
-		if not offlineClone or unloaded then
-			unload()
-			return
-		end
-		attachCouchToTarget(offlineClone)
+-- ================= TẠO GUI =================
+local uiParent = (type(gethui) == "function" and gethui()) or CoreGui
+local oldGui = uiParent:FindFirstChild("CouchFlingMenuUI")
+if oldGui then oldGui:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "CouchFlingMenuUI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+local okParent = pcall(function() gui.Parent = uiParent end)
+if not okParent then gui.Parent = lp:WaitForChild("PlayerGui") end
+
+local MAIN_SIZE = UDim2.fromOffset(275, 295)
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.fromOffset(275, 0)
+main.Position = UDim2.new(0.5, -137, 0.5, -147)
+main.BackgroundColor3 = Color3.fromRGB(20, 21, 28)
+main.BorderSizePixel = 0
+main.ClipsDescendants = true
+main.Parent = gui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 12)
+mainCorner.Parent = main
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(58, 62, 82)
+mainStroke.Thickness = 1.2
+mainStroke.Parent = main
+
+-- Thanh tiêu đề
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 36)
+topBar.BackgroundColor3 = Color3.fromRGB(28, 30, 40)
+topBar.BorderSizePixel = 0
+topBar.Parent = main
+
+local topCorner = Instance.new("UICorner")
+topCorner.CornerRadius = UDim.new(0, 12)
+topCorner.Parent = topBar
+
+local topFix = Instance.new("Frame")
+topFix.Size = UDim2.new(1, 0, 0, 12)
+topFix.Position = UDim2.new(0, 0, 1, -12)
+topFix.BackgroundColor3 = Color3.fromRGB(28, 30, 40)
+topFix.BorderSizePixel = 0
+topFix.Parent = topBar
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -76, 1, 0)
+title.Position = UDim2.fromOffset(12, 0)
+title.BackgroundTransparency = 1
+title.Text = "COUCH FLING"
+title.TextColor3 = Color3.fromRGB(235, 238, 250)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = topBar
+
+local function makeTopBtn(txt, xOff, bgColor)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(26, 24)
+	b.Position = UDim2.new(1, xOff, 0.5, -12)
+	b.BackgroundColor3 = bgColor
+	b.Text = txt
+	b.TextColor3 = Color3.fromRGB(245, 245, 250)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 14
+	b.AutoButtonColor = true
+	b.Parent = topBar
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 6)
+	c.Parent = b
+	return b
+end
+
+local minBtn = makeTopBtn("-", -62, Color3.fromRGB(52, 56, 74))
+local closeBtn = makeTopBtn("X", -32, Color3.fromRGB(195, 58, 68))
+
+-- Vùng nội dung
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, -20, 1, -46)
+body.Position = UDim2.fromOffset(10, 42)
+body.BackgroundTransparency = 1
+body.Parent = main
+
+local function makeInputRow(labelTxt, defaultVal, yPos, placeholder)
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.42, 0, 0, 28)
+	lbl.Position = UDim2.fromOffset(0, yPos)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelTxt
+	lbl.TextColor3 = Color3.fromRGB(190, 195, 215)
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextSize = 12
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = body
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.58, 0, 0, 28)
+	box.Position = UDim2.new(0.42, 0, 0, yPos)
+	box.BackgroundColor3 = Color3.fromRGB(32, 34, 46)
+	box.Text = tostring(defaultVal)
+	box.PlaceholderText = placeholder or ""
+	box.TextColor3 = Color3.fromRGB(240, 242, 255)
+	box.PlaceholderColor3 = Color3.fromRGB(115, 120, 140)
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 12
+	box.ClearTextOnFocus = false
+	box.Parent = body
+
+	local bc = Instance.new("UICorner")
+	bc.CornerRadius = UDim.new(0, 7)
+	bc.Parent = box
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 8)
+	pad.PaddingRight = UDim.new(0, 8)
+	pad.Parent = box
+
+	return box
+end
+
+local targetBox = makeInputRow("Tên mục tiêu:", CONFIG.TARGET_NAME, 4, "Trống = random")
+local toolBox = makeInputRow("Tên Tool:", CONFIG.REQUIRED_TOOL, 40, "couch")
+local delayBox = makeInputRow("Delay (giây):", CONFIG.START_DELAY, 76, "3")
+
+-- Thanh chỉnh độ trong suốt vòng tròn
+local alphaLbl = Instance.new("TextLabel")
+alphaLbl.Size = UDim2.new(1, 0, 0, 20)
+alphaLbl.Position = UDim2.fromOffset(0, 114)
+alphaLbl.BackgroundTransparency = 1
+alphaLbl.Text = "Độ trong suốt vòng tròn: 0%"
+alphaLbl.TextColor3 = Color3.fromRGB(190, 195, 215)
+alphaLbl.Font = Enum.Font.GothamMedium
+alphaLbl.TextSize = 12
+alphaLbl.TextXAlignment = Enum.TextXAlignment.Left
+alphaLbl.Parent = body
+
+local sliderBg = Instance.new("TextButton")
+sliderBg.Size = UDim2.new(1, 0, 0, 16)
+sliderBg.Position = UDim2.fromOffset(0, 138)
+sliderBg.BackgroundColor3 = Color3.fromRGB(36, 39, 54)
+sliderBg.Text = ""
+sliderBg.AutoButtonColor = false
+sliderBg.Parent = body
+
+local sBgCorner = Instance.new("UICorner")
+sBgCorner.CornerRadius = UDim.new(1, 0)
+sBgCorner.Parent = sliderBg
+
+local sliderFill = Instance.new("Frame")
+sliderFill.Size = UDim2.new(0, 0, 1, 0)
+sliderFill.BackgroundColor3 = Color3.fromRGB(88, 135, 255)
+sliderFill.BorderSizePixel = 0
+sliderFill.Parent = sliderBg
+
+local sFillCorner = Instance.new("UICorner")
+sFillCorner.CornerRadius = UDim.new(1, 0)
+sFillCorner.Parent = sliderFill
+
+-- Trạng thái
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(1, 0, 0, 20)
+statusLbl.Position = UDim2.fromOffset(0, 166)
+statusLbl.BackgroundTransparency = 1
+statusLbl.Text = "Trạng thái: Đang tắt"
+statusLbl.TextColor3 = Color3.fromRGB(145, 152, 175)
+statusLbl.Font = Enum.Font.Gotham
+statusLbl.TextSize = 12
+statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+statusLbl.Parent = body
+
+-- Nút Bật / Tắt
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.new(1, 0, 0, 38)
+toggleBtn.Position = UDim2.fromOffset(0, 196)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 175, 105)
+toggleBtn.Text = "BẮT ĐẦU"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 14
+toggleBtn.Parent = body
+
+local tCorner = Instance.new("UICorner")
+tCorner.CornerRadius = UDim.new(0, 9)
+tCorner.Parent = toggleBtn
+
+-- Vòng tròn nhỏ khi ẩn GUI
+local circleBtn = Instance.new("TextButton")
+circleBtn.Name = "RestoreCircle"
+circleBtn.Size = UDim2.fromOffset(44, 44)
+circleBtn.Position = UDim2.new(0, 18, 0.5, -22)
+circleBtn.BackgroundColor3 = Color3.fromRGB(28, 31, 44)
+circleBtn.Text = "CF"
+circleBtn.TextColor3 = Color3.fromRGB(235, 240, 255)
+circleBtn.Font = Enum.Font.GothamBold
+circleBtn.TextSize = 14
+circleBtn.Visible = false
+circleBtn.Parent = gui
+
+local cCorner = Instance.new("UICorner")
+cCorner.CornerRadius = UDim.new(1, 0)
+cCorner.Parent = circleBtn
+
+local cStroke = Instance.new("UIStroke")
+cStroke.Color = Color3.fromRGB(88, 135, 255)
+cStroke.Thickness = 1.6
+cStroke.Parent = circleBtn
+
+-- Animation mở GUI ban đầu
+TweenService:Create(main, TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+	Size = MAIN_SIZE,
+}):Play()
+
+local function setStatus(msg, col)
+	statusLbl.Text = "Trạng thái: " .. msg
+	statusLbl.TextColor3 = col or Color3.fromRGB(155, 162, 185)
+end
+
+local function updateToggleVisual(active)
+	TweenService:Create(toggleBtn, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		BackgroundColor3 = active and Color3.fromRGB(205, 62, 72) or Color3.fromRGB(46, 175, 105),
+	}):Play()
+	toggleBtn.Text = active and "DỪNG LẠI" or "BẮT ĐẦU"
+end
+
+-- Chỉnh độ trong suốt vòng tròn (0 -> 1)
+local circleAlpha = 0
+local function applyCircleAlpha(a)
+	circleAlpha = math.clamp(a, 0, 1)
+	sliderFill.Size = UDim2.new(circleAlpha, 0, 1, 0)
+	alphaLbl.Text = string.format("Độ trong suốt vòng tròn: %d%%", math.floor(circleAlpha * 100 + 0.5))
+	circleBtn.BackgroundTransparency = circleAlpha
+	circleBtn.TextTransparency = circleAlpha
+	cStroke.Transparency = circleAlpha
+end
+
+local draggingSlider = false
+local function updateSliderFromX(x)
+	local rel = (x - sliderBg.AbsolutePosition.X) / math.max(sliderBg.AbsoluteSize.X, 1)
+	applyCircleAlpha(rel)
+end
+
+sliderBg.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		draggingSlider = true
+		updateSliderFromX(inp.Position.X)
 	end
+end)
 
-	local elapsed = 0
-	local phase = "FRONT_WAIT"
-	local phaseTick = 0
-	local hitTime = 0
-	local grabTarget = rand(CONFIG.GRAB_MIN, CONFIG.GRAB_MAX)
-	local dropTimer = 0
-	local fallTimer = 0
-	local inVoidStage = false
-	local voidX, voidZ, voidY = 0, 0, -500
-	local voidDropCF = CFrame.new()
-	local initChar = isOffline and offlineClone or (targetPlr and targetPlr.Character)
-	local frontCF = getFrontCF(initChar)
-	local deadChar = nil
-	local respawnTimer = 0
-
-	if isOffline and frontCF then
-		offlineClone:PivotTo(frontCF)
+-- Kéo thả GUI chính & vòng tròn
+local draggingMain, mainDragStart, mainStartPos = false, nil, nil
+topBar.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		draggingMain = true
+		mainDragStart = inp.Position
+		mainStartPos = main.Position
 	end
+end)
 
-	steppedConn = RunService.Stepped:Connect(function()
-		if unloaded then return end
-		if isOffline then
-			for i = 1, #cloneParts do
-				local p = cloneParts[i]
-				if p and p.Parent and p.CanCollide then
-					p.CanCollide = false
-				end
-			end
-		elseif targetPlr and targetPlr.Parent and targetPlr.Character then
-			for _, d in ipairs(targetPlr.Character:GetDescendants()) do
-				if d:IsA("BasePart") then
-					if not couchFolder or not d:IsDescendantOf(couchFolder) then
-						if savedCollide[d] == nil then savedCollide[d] = d.CanCollide end
-						d.CanQuery = true
-					end
-					d.CanCollide = false
-				end
-			end
-		end
+local draggingCircle, circleDragStart, circleStartPos, circleMoved = false, nil, nil, false
+circleBtn.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		draggingCircle = true
+		circleMoved = false
+		circleDragStart = inp.Position
+		circleStartPos = circleBtn.Position
+	end
+end)
+
+local inputChangedConn = UserInputService.InputChanged:Connect(function(inp)
+	if inp.UserInputType ~= Enum.UserInputType.MouseMovement and inp.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+	if draggingSlider then
+		updateSliderFromX(inp.Position.X)
+	elseif draggingMain and mainDragStart and mainStartPos then
+		local delta = inp.Position - mainDragStart
+		main.Position = UDim2.new(mainStartPos.X.Scale, mainStartPos.X.Offset + delta.X, mainStartPos.Y.Scale, mainStartPos.Y.Offset + delta.Y)
+	elseif draggingCircle and circleDragStart and circleStartPos then
+		local delta = inp.Position - circleDragStart
+		if delta.Magnitude > 5 then circleMoved = true end
+		circleBtn.Position = UDim2.new(circleStartPos.X.Scale, circleStartPos.X.Offset + delta.X, circleStartPos.Y.Scale, circleStartPos.Y.Offset + delta.Y)
+	end
+end)
+
+local inputEndedConn = UserInputService.InputEnded:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		draggingSlider = false
+		draggingMain = false
+		draggingCircle = false
+	end
+end)
+
+-- Ẩn / Hiện GUI kèm animation nhẹ
+minBtn.MouseButton1Click:Connect(function()
+	local tw = TweenService:Create(main, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+		Size = UDim2.fromOffset(275, 0),
+	})
+	tw:Play()
+	tw.Completed:Once(function()
+		main.Visible = false
+		circleBtn.Size = UDim2.fromOffset(0, 0)
+		circleBtn.Visible = true
+		TweenService:Create(circleBtn, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+			Size = UDim2.fromOffset(44, 44),
+		}):Play()
 	end)
+end)
 
-	renderConn = RunService.RenderStepped:Connect(function(dt)
-		if unloaded then return end
+circleBtn.MouseButton1Click:Connect(function()
+	if circleMoved then return end
+	circleBtn.Visible = false
+	main.Size = UDim2.fromOffset(275, 0)
+	main.Visible = true
+	TweenService:Create(main, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = MAIN_SIZE,
+	}):Play()
+end)
 
-		local tChar, tRoot
-		if isOffline then
-			if not offlineClone or not offlineClone.Parent or not cloneRoot then
-				unload()
-				return
-			end
-			tChar, tRoot = offlineClone, cloneRoot
-		else
-			if not targetPlr or not targetPlr.Parent then
-				unload()
-				return
-			end
-			tChar = targetPlr.Character
-			tRoot = getRoot(tChar)
-			if tChar and tRoot and attachedChar ~= tChar then
-				attachCouchToTarget(tChar)
+-- ================= LOGIC CHẠY FLING =================
+local function startFling()
+	stopFling()
+
+	CONFIG.TARGET_NAME = targetBox.Text
+	CONFIG.REQUIRED_TOOL = toolBox.Text
+	CONFIG.START_DELAY = tonumber(delayBox.Text) or 3
+
+	local toolQuery = string.lower((CONFIG.REQUIRED_TOOL or ""):gsub("^%s*(.-)%s*$", "%1"))
+	local sourceTool, isEquipped = findLocalTool(toolQuery)
+	if not sourceTool then
+		setStatus("Không thấy tool '" .. CONFIG.REQUIRED_TOOL .. "'!", Color3.fromRGB(235, 95, 95))
+		updateToggleVisual(false)
+		return
+	end
+
+	local savedAnims = captureToolAnims(sourceTool, isEquipped, toolQuery)
+	local prevArch = sourceTool.Archivable
+	sourceTool.Archivable = true
+	local okTpl, toolTemplate = pcall(function() return sourceTool:Clone() end)
+	sourceTool.Archivable = prevArch
+	if not okTpl or not toolTemplate then
+		setStatus("Lỗi sao chép tool!", Color3.fromRGB(235, 95, 95))
+		updateToggleVisual(false)
+		return
+	end
+
+	local function attachCouchToTarget(tChar)
+		clearCouch()
+		local hand = tChar:FindFirstChild("RightHand") or tChar:FindFirstChild("Right Arm")
+		if not hand or not hand:IsA("BasePart") then return end
+
+		local copy = toolTemplate:Clone()
+		local gripCF = copy.Grip
+		for _, d in ipairs(copy:GetDescendants()) do
+			if d:IsA("BaseScript") or d:IsA("Sound") then
+				d:Destroy()
+			elseif d:IsA("Seat") or d:IsA("VehicleSeat") then
+				d.Disabled = false
 			end
 		end
 
-		dt = math.min(dt, 0.05)
+		local handle = copy:FindFirstChild("Handle") or copy:FindFirstChildWhichIsA("BasePart", true)
+		if not handle then copy:Destroy() return end
 
-		local myChar = lp.Character
-		local myRoot = getRoot(myChar)
-		local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+		local folder = Instance.new("Folder")
+		folder.Name = "ClientFakeCouch"
+		for _, child in ipairs(copy:GetChildren()) do
+			child.Parent = folder
+		end
+		copy:Destroy()
+		folder.Parent = tChar
+		couchFolder = folder
 
-		if phase == "FRONT_WAIT" then
-			elapsed += dt
-			if tChar and tRoot then
-				if not frontCF then frontCF = getFrontCF(tChar) end
-				if frontCF then
-					if not isOffline then
-						tRoot.AssemblyLinearVelocity = Vector3.zero
-						tRoot.AssemblyAngularVelocity = Vector3.zero
+		local connected = { [handle] = true }
+		for _, p in ipairs(handle:GetConnectedParts(true)) do
+			connected[p] = true
+		end
+
+		couchSeat = nil
+		for _, d in ipairs(folder:GetDescendants()) do
+			if d:IsA("BasePart") then
+				local isSeat = d:IsA("Seat") or d:IsA("VehicleSeat")
+				if isSeat and not couchSeat then couchSeat = d end
+				d.CanCollide = false
+				d.CanTouch = isSeat
+				d.CanQuery = false
+				d.Massless = true
+				d.Anchored = false
+				d.LocalTransparencyModifier = 0
+				if d ~= handle and not connected[d] then
+					local w = Instance.new("WeldConstraint")
+					w.Part0 = handle
+					w.Part1 = d
+					w.Parent = d
+				end
+				if isOffline then table.insert(cloneParts, d) end
+			end
+		end
+		if not couchSeat then couchSeat = handle end
+
+		local hum = tChar:FindFirstChildOfClass("Humanoid")
+		local isR6 = hum and (hum.RigType == Enum.HumanoidRigType.R6) or false
+		local att = hand:FindFirstChild("RightGripAttachment")
+		local handGrip = (att and att:IsA("Attachment") and att.CFrame)
+			or (isR6 and (CFrame.new(0, -1, 0) * CFrame.Angles(-math.pi / 2, 0, 0))
+				or (CFrame.new(0, -0.25, 0) * CFrame.Angles(-math.pi / 2, 0, 0)))
+
+		local weld = Instance.new("Weld")
+		weld.Name = "FakeRightGrip"
+		weld.Part0 = hand
+		weld.Part1 = handle
+		weld.C0 = handGrip
+		weld.C1 = gripCF
+		weld.Parent = hand
+		fakeGripWeld = weld
+
+		if hum then
+			local animator = hum:FindFirstChildOfClass("Animator")
+			if not animator then
+				animator = Instance.new("Animator")
+				animator.Parent = hum
+			end
+
+			local animList = (#savedAnims > 0) and savedAnims or {
+				{ id = isR6 and "rbxassetid://182393478" or "rbxassetid://507768375", speed = 1 },
+			}
+			for _, info in ipairs(animList) do
+				local a = Instance.new("Animation")
+				a.AnimationId = info.id
+				local ok, tr = pcall(animator.LoadAnimation, animator, a)
+				if ok and tr then
+					tr.Priority = Enum.AnimationPriority.Action4
+					tr.Looped = true
+					tr:Play(0, 1, info.speed)
+					table.insert(activeTracks, tr)
+				end
+				a:Destroy()
+			end
+		end
+
+		attachedChar = tChar
+	end
+
+	isRunning = true
+	local myRunId = runId
+	updateToggleVisual(true)
+	setStatus("Đang tìm mục tiêu...", Color3.fromRGB(240, 200, 90))
+
+	local rawTarget = (CONFIG.TARGET_NAME or ""):gsub("^@+", ""):gsub("^%s*(.-)%s*$", "%1")
+	local query = string.lower(rawTarget)
+
+	task.spawn(function()
+		targetPlr = findTargetPlayer(query)
+		if not targetPlr then
+			isOffline = true
+			setStatus("Đang tải skin Offline...", Color3.fromRGB(240, 200, 90))
+			offlineClone = buildOfflineRig(rawTarget)
+			if not isRunning or myRunId ~= runId then
+				if offlineClone then offlineClone:Destroy() offlineClone = nil end
+				return
+			end
+			if not offlineClone then
+				stopFling()
+				updateToggleVisual(false)
+				setStatus("Không tìm thấy người chơi!", Color3.fromRGB(235, 95, 95))
+				return
+			end
+			attachCouchToTarget(offlineClone)
+			setStatus("Offline: " .. rawTarget, Color3.fromRGB(100, 225, 145))
+		else
+			isOffline = false
+			setStatus("Online: " .. targetPlr.Name, Color3.fromRGB(100, 225, 145))
+		end
+
+		local elapsed = 0
+		local phase = "FRONT_WAIT"
+		local phaseTick = 0
+		local hitTime = 0
+		local grabTarget = rand(CONFIG.GRAB_MIN, CONFIG.GRAB_MAX)
+		local dropTimer = 0
+		local fallTimer = 0
+		local inVoidStage = false
+		local voidX, voidZ, voidY = 0, 0, -500
+		local voidDropCF = CFrame.new()
+		local initChar = isOffline and offlineClone or (targetPlr and targetPlr.Character)
+		local frontCF = getFrontCF(initChar)
+		local deadChar = nil
+		local respawnTimer = 0
+
+		if isOffline and frontCF then
+			offlineClone:PivotTo(frontCF)
+		end
+
+		steppedConn = RunService.Stepped:Connect(function()
+			if not isRunning or myRunId ~= runId then return end
+			if isOffline then
+				for i = 1, #cloneParts do
+					local p = cloneParts[i]
+					if p and p.Parent and p.CanCollide then
+						p.CanCollide = false
 					end
-					tChar:PivotTo(frontCF)
+				end
+			elseif targetPlr and targetPlr.Parent and targetPlr.Character then
+				for _, d in ipairs(targetPlr.Character:GetDescendants()) do
+					if d:IsA("BasePart") then
+						if not couchFolder or not d:IsDescendantOf(couchFolder) then
+							if savedCollide[d] == nil then savedCollide[d] = d.CanCollide end
+							d.CanQuery = true
+						end
+						d.CanCollide = false
+					end
 				end
 			end
-			if elapsed >= CONFIG.START_DELAY then
-				phase = "JITTER"
-				hitTime = 0
-				grabTarget = rand(CONFIG.GRAB_MIN, CONFIG.GRAB_MAX)
-			end
+		end)
 
-		elseif phase == "JITTER" then
-			if not myChar or not myRoot or not myHum or myHum.Health <= 0 then
-				clearFakeSeat()
-				phase = "WAIT_RESPAWN"
-				deadChar = myChar
-				respawnTimer = CONFIG.RESPAWN_DELAY
-				return
-			end
-			if not tChar or not tRoot then return end
+		renderConn = RunService.RenderStepped:Connect(function(dt)
+			if not isRunning or myRunId ~= runId then return end
 
-			local myPos = myRoot.Position
-			phaseTick += 1
-			local yOffset = (phaseTick % 2 == 0) and CONFIG.JITTER_Y or -CONFIG.JITTER_Y
-			local crazyRot = CFrame.Angles(rand(-math.pi, math.pi), rand(-math.pi, math.pi), rand(-math.pi, math.pi))
-
-			if not isOffline then
-				tRoot.AssemblyLinearVelocity = Vector3.zero
-				tRoot.AssemblyAngularVelocity = Vector3.zero
-			end
-			tChar:PivotTo(CFrame.new(myPos.X, myPos.Y + yOffset, myPos.Z) * crazyRot)
-
-			hitTime += dt
-			if hitTime >= grabTarget or (hitTime >= CONFIG.GRAB_MIN and isSeated(myHum)) then
-				phase = "SEATED_DROP"
-				dropTimer = 0
-				inVoidStage = false
-				local _, myYaw, _ = myRoot.CFrame:ToEulerAnglesYXZ()
-				tChar:PivotTo(CFrame.new(myPos) * CFrame.Angles(0, myYaw, 0))
-				voidX, voidZ, voidY = myPos.X, myPos.Z, getVoidY()
-				voidDropCF = CFrame.new(voidX, voidY + 18, voidZ) * CFrame.Angles(0, myYaw, 0)
-				forceSeatOnCouch(myRoot, myHum)
-			end
-
-		elseif phase == "SEATED_DROP" then
-			dropTimer += dt
-			if not myChar or not myChar.Parent or not myRoot or not myRoot.Parent or not myHum or myHum.Health <= 0 then
-				clearFakeSeat()
-				phase = "WAIT_RESPAWN"
-				deadChar = myChar
-				respawnTimer = CONFIG.RESPAWN_DELAY
-				return
-			end
-
-			if dropTimer < CONFIG.SEAT_SHOW_TIME then
-				myHum.Sit = true
-				return
-			end
-
-			if not inVoidStage then
-				inVoidStage = true
-				clearFakeSeat()
-			end
-
-			if tChar and tRoot then
-				if not isOffline then
-					tRoot.AssemblyLinearVelocity = Vector3.zero
-					tRoot.AssemblyAngularVelocity = Vector3.zero
+			local tChar, tRoot
+			if isOffline then
+				if not offlineClone or not offlineClone.Parent or not cloneRoot then
+					stopFling()
+					updateToggleVisual(false)
+					setStatus("Đã dừng", Color3.fromRGB(145, 152, 175))
+					return
 				end
-				tChar:PivotTo(voidDropCF)
-			end
-
-			local seatCF = (couchSeat and couchSeat.Parent) and couchSeat.CFrame or voidDropCF
-			myHum.Sit = true
-			myRoot.CFrame = seatCF * CFrame.new(0, 1.5, 0)
-			myRoot.AssemblyLinearVelocity = Vector3.zero
-			myRoot.AssemblyAngularVelocity = Vector3.zero
-
-			if dropTimer >= CONFIG.SEAT_SHOW_TIME + CONFIG.VOID_SHOW_TIME then
-				clearFakeSeat()
-				if tChar and tRoot and frontCF then
-					tChar:PivotTo(frontCF)
+				tChar, tRoot = offlineClone, cloneRoot
+			else
+				if not targetPlr or not targetPlr.Parent then
+					stopFling()
+					updateToggleVisual(false)
+					setStatus("Mục tiêu đã thoát server", Color3.fromRGB(235, 95, 95))
+					return
 				end
-				myHum.Sit = false
-				pcall(function() myHum:ChangeState(Enum.HumanoidStateType.Freefall) end)
-				myRoot.CFrame = CFrame.new(voidX, voidY - 40, voidZ)
-				myRoot.AssemblyLinearVelocity = Vector3.new(0, -280, 0)
-				phase = "VOID_FALL"
-				fallTimer = 0
+				tChar = targetPlr.Character
+				tRoot = getRoot(tChar)
+				if tChar and tRoot and attachedChar ~= tChar then
+					attachCouchToTarget(tChar)
+				end
 			end
 
-		elseif phase == "VOID_FALL" then
-			fallTimer += dt
-			if not myChar or not myChar.Parent or not myRoot or not myRoot.Parent or not myHum or myHum.Health <= 0 then
-				clearFakeSeat()
-				phase = "WAIT_RESPAWN"
-				deadChar = myChar
-				respawnTimer = CONFIG.RESPAWN_DELAY
-				return
-			end
+			dt = math.min(dt, 0.05)
 
-			if myRoot.Position.Y > voidY - 10 then
-				myHum.Sit = false
-				myRoot.CFrame = CFrame.new(voidX, voidY - 40, voidZ)
-				myRoot.AssemblyLinearVelocity = Vector3.new(0, -280, 0)
-			end
+			local myChar = lp.Character
+			local myRoot = getRoot(myChar)
+			local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
 
-			if fallTimer >= CONFIG.FORCE_KILL_TIMEOUT and myRoot.Position.Y <= voidY - 5 then
-				myHum.Health = 0
-			end
-
-		else -- WAIT_RESPAWN
-			if myChar and myChar ~= deadChar and myRoot and myHum and myHum.Health > 0 then
-				respawnTimer -= dt
-				if respawnTimer <= 0 then
-					frontCF = getFrontCF(tChar)
+			if phase == "FRONT_WAIT" then
+				elapsed += dt
+				if tChar and tRoot then
+					if not frontCF then frontCF = getFrontCF(tChar) end
+					if frontCF then
+						if not isOffline then
+							tRoot.AssemblyLinearVelocity = Vector3.zero
+							tRoot.AssemblyAngularVelocity = Vector3.zero
+						end
+						tChar:PivotTo(frontCF)
+					end
+				end
+				if elapsed >= CONFIG.START_DELAY then
 					phase = "JITTER"
 					hitTime = 0
 					grabTarget = rand(CONFIG.GRAB_MIN, CONFIG.GRAB_MAX)
 				end
+
+			elseif phase == "JITTER" then
+				if not myChar or not myRoot or not myHum or myHum.Health <= 0 then
+					clearFakeSeat()
+					phase = "WAIT_RESPAWN"
+					deadChar = myChar
+					respawnTimer = CONFIG.RESPAWN_DELAY
+					return
+				end
+				if not tChar or not tRoot then return end
+
+				local myPos = myRoot.Position
+				phaseTick += 1
+				local yOffset = (phaseTick % 2 == 0) and CONFIG.JITTER_Y or -CONFIG.JITTER_Y
+				local crazyRot = CFrame.Angles(rand(-math.pi, math.pi), rand(-math.pi, math.pi), rand(-math.pi, math.pi))
+
+				if not isOffline then
+					tRoot.AssemblyLinearVelocity = Vector3.zero
+					tRoot.AssemblyAngularVelocity = Vector3.zero
+				end
+				tChar:PivotTo(CFrame.new(myPos.X, myPos.Y + yOffset, myPos.Z) * crazyRot)
+
+				hitTime += dt
+				if hitTime >= grabTarget or (hitTime >= CONFIG.GRAB_MIN and isSeated(myHum)) then
+					phase = "SEATED_DROP"
+					dropTimer = 0
+					inVoidStage = false
+					local _, myYaw, _ = myRoot.CFrame:ToEulerAnglesYXZ()
+					tChar:PivotTo(CFrame.new(myPos) * CFrame.Angles(0, myYaw, 0))
+					voidX, voidZ, voidY = myPos.X, myPos.Z, getVoidY()
+					voidDropCF = CFrame.new(voidX, voidY + 18, voidZ) * CFrame.Angles(0, myYaw, 0)
+					forceSeatOnCouch(myRoot, myHum)
+				end
+
+			elseif phase == "SEATED_DROP" then
+				dropTimer += dt
+				if not myChar or not myChar.Parent or not myRoot or not myRoot.Parent or not myHum or myHum.Health <= 0 then
+					clearFakeSeat()
+					phase = "WAIT_RESPAWN"
+					deadChar = myChar
+					respawnTimer = CONFIG.RESPAWN_DELAY
+					return
+				end
+
+				if dropTimer < CONFIG.SEAT_SHOW_TIME then
+					myHum.Sit = true
+					return
+				end
+
+				if not inVoidStage then
+					inVoidStage = true
+					clearFakeSeat()
+				end
+
+				if tChar and tRoot then
+					if not isOffline then
+						tRoot.AssemblyLinearVelocity = Vector3.zero
+						tRoot.AssemblyAngularVelocity = Vector3.zero
+					end
+					tChar:PivotTo(voidDropCF)
+				end
+
+				local seatCF = (couchSeat and couchSeat.Parent) and couchSeat.CFrame or voidDropCF
+				myHum.Sit = true
+				myRoot.CFrame = seatCF * CFrame.new(0, 1.5, 0)
+				myRoot.AssemblyLinearVelocity = Vector3.zero
+				myRoot.AssemblyAngularVelocity = Vector3.zero
+
+				if dropTimer >= CONFIG.SEAT_SHOW_TIME + CONFIG.VOID_SHOW_TIME then
+					clearFakeSeat()
+					if tChar and tRoot and frontCF then
+						tChar:PivotTo(frontCF)
+					end
+					myHum.Sit = false
+					pcall(function() myHum:ChangeState(Enum.HumanoidStateType.Freefall) end)
+					myRoot.CFrame = CFrame.new(voidX, voidY - 40, voidZ)
+					myRoot.AssemblyLinearVelocity = Vector3.new(0, -280, 0)
+					phase = "VOID_FALL"
+					fallTimer = 0
+				end
+
+			elseif phase == "VOID_FALL" then
+				fallTimer += dt
+				if not myChar or not myChar.Parent or not myRoot or not myRoot.Parent or not myHum or myHum.Health <= 0 then
+					clearFakeSeat()
+					phase = "WAIT_RESPAWN"
+					deadChar = myChar
+					respawnTimer = CONFIG.RESPAWN_DELAY
+					return
+				end
+
+				if myRoot.Position.Y > voidY - 10 then
+					myHum.Sit = false
+					myRoot.CFrame = CFrame.new(voidX, voidY - 40, voidZ)
+					myRoot.AssemblyLinearVelocity = Vector3.new(0, -280, 0)
+				end
+
+				if fallTimer >= CONFIG.FORCE_KILL_TIMEOUT and myRoot.Position.Y <= voidY - 5 then
+					myHum.Health = 0
+				end
+
+			else -- WAIT_RESPAWN
+				if myChar and myChar ~= deadChar and myRoot and myHum and myHum.Health > 0 then
+					respawnTimer -= dt
+					if respawnTimer <= 0 then
+						frontCF = getFrontCF(tChar)
+						phase = "JITTER"
+						hitTime = 0
+						grabTarget = rand(CONFIG.GRAB_MIN, CONFIG.GRAB_MAX)
+					end
+				end
 			end
-		end
+		end)
 	end)
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+	if isRunning then
+		stopFling()
+		updateToggleVisual(false)
+		setStatus("Đang tắt", Color3.fromRGB(145, 152, 175))
+	else
+		startFling()
+	end
 end)
+
+local function fullUnload()
+	stopFling()
+	if inputChangedConn then inputChangedConn:Disconnect() inputChangedConn = nil end
+	if inputEndedConn then inputEndedConn:Disconnect() inputEndedConn = nil end
+	if gui then gui:Destroy() gui = nil end
+	if env._PullRealFlingUnload == fullUnload then env._PullRealFlingUnload = nil end
+end
+env._PullRealFlingUnload = fullUnload
+
+closeBtn.MouseButton1Click:Connect(fullUnload)
