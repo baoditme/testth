@@ -9776,10 +9776,11 @@ local built, buildErr = xpcall(function()
         return win._order
     end
 
-    local refreshLiveAvatar, playEmoteOnPreview, playEmoteOnSelf, stopEmoteOnSelf, applyTrackState
+    local refreshLiveAvatar, playEmoteOnPreview, playEmoteOnSelf, stopEmoteOnSelf, applyTrackState, syncAllWornGrids
     local showLivePanel = true
     local emoteSpeed = 1
     local emoteFrozen = false
+    local modeChoice = hasBrookRemotes() and "Brookhaven (Server)" or "Visual-only (Overlay 100%)"
     do
         local mainFrame = win.Gui:FindFirstChildOfClass("Frame")
         if mainFrame then
@@ -10065,7 +10066,7 @@ local built, buildErr = xpcall(function()
             end
 
             local function getActiveDesc()
-                if App.Current and App.Current.Data then
+                if modeChoice ~= "Brookhaven (Server)" and App.Current and App.Current.Data then
                     local ok, d = pcall(Codec.decode, App.Current.Data)
                     if ok and d then return d, true end
                 end
@@ -10326,6 +10327,7 @@ local built, buildErr = xpcall(function()
     end
     App.Refresh = function()
         if refreshLiveAvatar then task.defer(refreshLiveAvatar) end
+        task.defer(syncAllWornGrids)
     end
     App.ToastSink = function(spec)
         if type(spec) == "table" then
@@ -10335,42 +10337,158 @@ local built, buildErr = xpcall(function()
 
     local WEAR_DELAY = 0.45
     local ACC_DELAY = 0.85
+    local MAX_ROUNDS = 5
+    local MAX_TRY_PER_ITEM = 3
     local function wearBrookDesc(desc)
         local rem = RS:FindFirstChild("Remotes")
         local wearR = rem and rem:FindFirstChild("Wear")
         local colorR = rem and rem:FindFirstChild("ChangeBodyColor")
         if not wearR then return false, "Không có Remotes.Wear" end
+
+        local bKeys = {"Torso","RightArm","LeftArm","RightLeg","LeftLeg","Head"}
+        local cKeys = {"Shirt","Pants","GraphicTShirt","Face"}
+        local aKeys = {"IdleAnimation","WalkAnimation","RunAnimation","JumpAnimation","FallAnimation","ClimbAnimation","SwimAnimation","MoodAnimation"}
+
         local function fire(r, v)
             if r:IsA("RemoteFunction") then pcall(r.InvokeServer, r, v)
             elseif r:IsA("RemoteEvent") then pcall(r.FireServer, r, v) end
         end
-        for _, key in ipairs({"Torso","RightArm","LeftArm","RightLeg","LeftLeg","Head"}) do
-            local id = tonumber(desc[key]) or 0
-            if id ~= 0 then fire(wearR, id); task.wait(WEAR_DELAY) end
-        end
-        for _, key in ipairs({"Shirt","Pants","GraphicTShirt","Face"}) do
-            local id = tonumber(desc[key]) or 0
-            if id ~= 0 then fire(wearR, id); task.wait(WEAR_DELAY) end
-        end
-        local okAcc, list = pcall(desc.GetAccessories, desc, true)
-        if okAcc and type(list) == "table" then
-            for _, a in ipairs(list) do
-                local id = tonumber(a.AssetId)
-                if id and id ~= 0 then fire(wearR, id); task.wait(ACC_DELAY) end
+
+        local function snapFromDesc(d, char)
+            local accs = {}
+            local okA, list = pcall(d.GetAccessories, d, true)
+            if okA and type(list) == "table" then
+                for _, a in ipairs(list) do
+                    local id = tonumber(a.AssetId)
+                    if id and id ~= 0 then accs[id] = true end
+                end
             end
+            local body, clothes, anims = {}, {}, {}
+            for i, k in ipairs(bKeys) do body[i] = tonumber(d[k]) or 0 end
+            for _, k in ipairs(cKeys) do clothes[k] = tonumber(d[k]) or 0 end
+            for _, k in ipairs(aKeys) do anims[k] = tonumber(d[k]) or 0 end
+            local color
+            local bc = char and char:FindFirstChild("Body Colors")
+            if bc then color = bc.HeadColor.Name
+            else
+                local okC, brick = pcall(BrickColor.new, d.HeadColor)
+                color = okC and brick.Name or nil
+            end
+            return {accs = accs, body = body, clothes = clothes, anims = anims, color = color}
         end
-        for _, key in ipairs({"IdleAnimation","WalkAnimation","RunAnimation","JumpAnimation","FallAnimation","ClimbAnimation","SwimAnimation","MoodAnimation"}) do
-            local id = tonumber(desc[key]) or 0
-            if id ~= 0 then fire(wearR, id); task.wait(WEAR_DELAY) end
+
+        local function readMine()
+            local char = lp.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not hum then return nil end
+            local ok, d = pcall(hum.GetAppliedDescription, hum)
+            return ok and d and snapFromDesc(d, char) or nil
         end
-        if colorR then
-            local okB, bc = pcall(BrickColor.new, desc.HeadColor)
-            if okB and bc then fire(colorR, bc.Name); task.wait(0.4) end
+
+        local function sigOf(s)
+            local ids = {}
+            for id in pairs(s.accs) do ids[#ids + 1] = id end
+            table.sort(ids)
+            local parts = {table.concat(ids, ","), table.concat(s.body, ","), tostring(s.color or "")}
+            for _, k in ipairs(cKeys) do parts[#parts + 1] = tostring(s.clothes[k]) end
+            for _, k in ipairs(aKeys) do parts[#parts + 1] = tostring(s.anims[k]) end
+            return table.concat(parts, "|")
         end
-        return true
+
+        local function waitSettled(limit)
+            local t0, last, stable = os.clock(), nil, 0
+            while App.alive() and os.clock() - t0 < (limit or 6) do
+                local s = readMine()
+                if s then
+                    local sg = sigOf(s)
+                    if sg == last then
+                        stable += 1
+                        if stable >= 2 then return s end
+                    else
+                        last, stable = sg, 0
+                    end
+                end
+                task.wait(0.35)
+            end
+            return readMine()
+        end
+
+        local function sortedKeys(map)
+            local out = {}
+            for k in pairs(map) do out[#out + 1] = k end
+            table.sort(out)
+            return out
+        end
+
+        local target = snapFromDesc(desc, nil)
+        local tries = {}
+
+        for round = 1, MAX_ROUNDS + 1 do
+            if not App.alive() then return false, "Đã đóng GUI" end
+            local mine = waitSettled(6)
+            if not mine then return false, "Không đọc được avatar hiện tại" end
+
+            local acts = {}
+            for i, k in ipairs(bKeys) do
+                local want, cur = target.body[i], mine.body[i]
+                if want ~= cur then
+                    table.insert(acts, {key = "body:" .. k, id = (want ~= 0) and want or cur, delay = WEAR_DELAY})
+                end
+            end
+            for _, id in ipairs(sortedKeys(mine.accs)) do
+                if not target.accs[id] then
+                    table.insert(acts, {key = "xacc:" .. id, id = id, delay = ACC_DELAY})
+                end
+            end
+            for _, k in ipairs(cKeys) do
+                local want, cur = target.clothes[k], mine.clothes[k]
+                if want ~= cur then
+                    table.insert(acts, {key = "cloth:" .. k, id = (want ~= 0) and want or cur, delay = WEAR_DELAY})
+                end
+            end
+            for _, id in ipairs(sortedKeys(target.accs)) do
+                if not mine.accs[id] then
+                    table.insert(acts, {key = "acc:" .. id, id = id, delay = ACC_DELAY})
+                end
+            end
+            for _, k in ipairs(aKeys) do
+                local want = target.anims[k]
+                if want ~= 0 and mine.anims[k] ~= want then
+                    table.insert(acts, {key = "anim:" .. k, id = want, delay = WEAR_DELAY})
+                end
+            end
+            if colorR and target.color and mine.color ~= target.color then
+                table.insert(acts, {key = "color:skin", color = target.color, delay = 0.4})
+            end
+
+            if #acts == 0 then
+                if refreshLiveAvatar then task.defer(refreshLiveAvatar) end
+                return true, ("Khớp 100%% (lượt %d)"):format(round)
+            end
+            if round > MAX_ROUNDS then
+                if refreshLiveAvatar then task.defer(refreshLiveAvatar) end
+                return false, "Chưa khớp hết (" .. #acts .. " mục còn lệch)"
+            end
+
+            local attempted = 0
+            for _, a in ipairs(acts) do
+                if not App.alive() then return false, "Đã đóng GUI" end
+                tries[a.key] = (tries[a.key] or 0) + 1
+                if tries[a.key] <= MAX_TRY_PER_ITEM then
+                    attempted += 1
+                    if a.color then fire(colorR, a.color) else fire(wearR, a.id) end
+                    task.wait(a.delay)
+                end
+            end
+            if attempted == 0 then
+                if refreshLiveAvatar then task.defer(refreshLiveAvatar) end
+                return false, "Hết lượt thử (" .. #acts .. " mục còn lệch)"
+            end
+            task.wait(0.4)
+        end
+        return false, "Không xác định"
     end
 
-    local modeChoice = hasBrookRemotes() and "Brookhaven (Server)" or "Visual-only (Overlay 100%)"
     local function applyProfileWithMode(profile)
         if not profile or not profile.Description then notify("Không có dữ liệu avatar", "error") return end
         task.spawn(function()
@@ -10638,6 +10756,79 @@ local built, buildErr = xpcall(function()
         }
     end
 
+    local function readWornSet()
+        local set = {}
+        local colorName = nil
+        local desc, owned
+        if modeChoice ~= "Brookhaven (Server)" and App.Current and App.Current.Data then
+            local ok, d = pcall(Codec.decode, App.Current.Data)
+            if ok and d then desc, owned = d, true end
+        end
+        if not desc then
+            local char = lp.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum then
+                local ok, d = pcall(hum.GetAppliedDescription, hum)
+                if ok and d then desc, owned = d, false end
+            end
+        end
+        if not desc then return set, nil end
+        for _, k in ipairs(BODY_KEYS) do
+            local id = tonumber(desc[k]) or 0
+            if id ~= 0 then set[id] = true end
+        end
+        for _, k in ipairs(CLOTH_KEYS) do
+            local id = tonumber(desc[k]) or 0
+            if id ~= 0 then set[id] = true end
+        end
+        for _, k in ipairs(ANIM_KEYS) do
+            local id = tonumber(desc[k]) or 0
+            if id ~= 0 then set[id] = true end
+        end
+        local okA, accs = pcall(desc.GetAccessories, desc, true)
+        if okA and type(accs) == "table" then
+            for _, a in ipairs(accs) do
+                local id = tonumber(a.AssetId)
+                if id and id ~= 0 then set[id] = true end
+            end
+        end
+        local char = lp.Character
+        local bc = char and char:FindFirstChild("Body Colors")
+        if bc then
+            colorName = bc.HeadColor.Name
+        else
+            local okC, brick = pcall(BrickColor.new, desc.HeadColor)
+            if okC and brick then colorName = brick.Name end
+        end
+        if owned then pcall(function() desc:Destroy() end) end
+        return set, colorName
+    end
+
+    local allItemGrids = {}
+    local function syncGridWorn(g, set, colorName)
+        if not g or g.noWornSync or #g.items == 0 then return end
+        if not set then set, colorName = readWornSet() end
+        for _, it in ipairs(g.items) do
+            local worn = false
+            if it.kind == "color" then
+                worn = (colorName ~= nil and tostring(it.id) == tostring(colorName))
+            else
+                local idNum = tonumber(it.id)
+                worn = (idNum ~= nil and set[idNum] == true)
+            end
+            it._worn = worn
+            g:setState(it.key, worn and "ok" or "pending", "OK")
+        end
+    end
+
+    syncAllWornGrids = function()
+        if #allItemGrids == 0 then return end
+        local set, colorName = readWornSet()
+        for _, g in ipairs(allItemGrids) do
+            syncGridWorn(g, set, colorName)
+        end
+    end
+
     local function createItemGrid(page, title, height, onItemClick, cfg)
         cfg = cfg or {}
         local order = cfg.order or nextOrder()
@@ -10657,7 +10848,8 @@ local built, buildErr = xpcall(function()
         })
         local emptyLbl = uiLabel({Parent = container, Size = UDim2.new(1, -24, 0, 36), Position = UDim2.new(0, 12, 0.5, -8), TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = C.sub, TextSize = 12, TextWrapped = true, Text = "Chưa có item"})
 
-        local g = {boxes = {}, items = {}, title = title, tag = container}
+        local g = {boxes = {}, items = {}, title = title, tag = container, noWornSync = cfg.noWornSync == true}
+        if not g.noWornSync then table.insert(allItemGrids, g) end
         function g:clear(msg)
             purgeQueue(g.tag)
             for _, b in pairs(g.boxes) do b.frame:Destroy() end
@@ -10683,6 +10875,7 @@ local built, buildErr = xpcall(function()
             countLbl.Text = #g.items > 0 and (#g.items .. " item") or ""
             emptyLbl.Visible = (#g.items == 0)
             if #g.items == 0 then emptyLbl.Text = "Không có item nào" end
+            if not g.noWornSync and #g.items > 0 then syncGridWorn(g) end
         end
         function g:setState(key, state, txt)
             local b = g.boxes[key]
@@ -10705,9 +10898,13 @@ local built, buildErr = xpcall(function()
                 if r then
                     if r:IsA("RemoteFunction") then pcall(r.InvokeServer, r, it.id)
                     else pcall(r.FireServer, r, it.id) end
-                    grid:setState(it.key, "ok", "SENT")
                     notify("Đã gửi lệnh Brook: " .. tostring(it.label), "success")
-                    if refreshLiveAvatar then task.delay(0.7, refreshLiveAvatar) end
+                    task.delay(0.55, function()
+                        if gridAlive then
+                            if refreshLiveAvatar then refreshLiveAvatar() end
+                            if syncAllWornGrids then syncAllWornGrids() end
+                        end
+                    end)
                 end
             else
                 if it.kind == "color" then
@@ -10746,10 +10943,13 @@ local built, buildErr = xpcall(function()
                 local remove = wornNow or (it._worn == true)
                 local ok, err = pcall(Catalog.edit, {catItem}, remove)
                 if ok then
-                    it._worn = not remove
-                    grid:setState(it.key, remove and "pending" or "ok")
                     notify((remove and "Đã bỏ: " or "Đã mặc: ") .. tostring(it.label), "success")
-                    if refreshLiveAvatar then task.delay(0.45, refreshLiveAvatar) end
+                    task.delay(0.35, function()
+                        if gridAlive then
+                            if refreshLiveAvatar then refreshLiveAvatar() end
+                            if syncAllWornGrids then syncAllWornGrids() end
+                        end
+                    end)
                 else
                     grid:setState(it.key, "failed")
                     notify((remove and "Lỗi bỏ: " or "Lỗi mặc: ") .. tostring(err), "warning")
@@ -11131,6 +11331,7 @@ local built, buildErr = xpcall(function()
 
     gridAnim = createItemGrid(tAnim.Page, "Emote (bấm = xem trước 3D)", 196, onClickEmote, {
         order = 0,
+        noWornSync = true,
         onStar = toggleEmoteFav,
         isStarred = function(it) return findAnimFav(it.id) ~= nil end,
     })
@@ -11138,6 +11339,7 @@ local built, buildErr = xpcall(function()
 
     gridAnimFav = createItemGrid(tAnim.Page, "Yêu thích", 196, onClickEmote, {
         order = 1,
+        noWornSync = true,
         onStar = toggleEmoteFav,
         isStarred = function(it) return findAnimFav(it.id) ~= nil end,
     })
@@ -11149,8 +11351,11 @@ local built, buildErr = xpcall(function()
     local function showLookPreview(row)
         if not row or not gridLooks then return end
         task.spawn(function()
-            local ok, desc = pcall(Looks.description, row)
-            if ok and desc then gridLooks:setItems(descToItems(desc), tostring(row.Name or "Skin"), false) end
+            local ok, desc = pcall(Codec.decode, row.Data)
+            if ok and desc then
+                gridLooks:setItems(descToItems(desc), tostring(row.Name or "Skin"), false)
+                pcall(function() desc:Destroy() end)
+            end
         end)
     end
 
@@ -11260,9 +11465,12 @@ local built, buildErr = xpcall(function()
     mkActBtn("Mặc skin", C.accent, 0.44, 1, function()
         if not selectedLook then notify("Chưa chọn skin", "warning") return end
         task.spawn(function()
-            local ok, desc = pcall(Looks.description, selectedLook)
-            if ok and desc then applyProfileWithMode({Name = selectedLook.Name, DisplayName = selectedLook.Name, Description = desc})
-            else notify("Lỗi: " .. tostring(desc), "error") end
+            local ok, desc = pcall(Codec.decode, selectedLook.Data)
+            if ok and desc then
+                applyProfileWithMode({Name = selectedLook.Name, DisplayName = selectedLook.Name, Description = desc})
+            else
+                notify("Lỗi: " .. tostring(desc), "error")
+            end
         end)
     end)
     mkActBtn("Chép mã", C.panel2, 0.30, 2, function()
