@@ -1,0 +1,1479 @@
+-- ============================================================
+--  Avatar Studio  |  Tab 1: Copy Skin   |  Tab 2: Lưu / Trang bị skin
+-- ============================================================
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+
+-- Trạng thái vòng đời chung
+local alive = true
+local busy = false
+local minimized = false
+local previewToken = 0
+local conns = {}
+local spinners = {}    -- ViewportFrame -> { cam, center, dist, page, scroll }
+local modelCache = {}  -- assetId -> Model | false
+local loadQueue = {}
+
+-- ==================== HELPER ====================
+
+local function getGuiParent()
+	if type(gethui) == "function" then
+		local ok, res = pcall(gethui)
+		if ok and res then return res end
+	end
+	local coreGui = game:GetService("CoreGui")
+	if type(cloneref) == "function" then
+		local ok, res = pcall(cloneref, coreGui)
+		if ok and res then return res end
+	end
+	if pcall(function() return coreGui.Name end) then
+		return coreGui
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function getRemotes()
+	if Remotes and Remotes.Parent == ReplicatedStorage then
+		return Remotes
+	end
+	Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	return Remotes
+end
+
+local function hasRemotes()
+	local rem = getRemotes()
+	return rem ~= nil and rem:FindFirstChild("Wear") ~= nil
+end
+
+local function callRemote(name, ...)
+	local rem = getRemotes()
+	if not rem then return false end
+	local r = rem:FindFirstChild(name)
+	if not r then return false end
+	if r:IsA("RemoteFunction") then
+		return pcall(r.InvokeServer, r, ...)
+	elseif r:IsA("RemoteEvent") then
+		return pcall(r.FireServer, r, ...)
+	end
+	return false
+end
+
+local copyFn = (type(setclipboard) == "function" and setclipboard)
+	or (type(toclipboard) == "function" and toclipboard)
+	or nil
+
+local function copyToClipboard(text)
+	if copyFn then
+		return (pcall(copyFn, text))
+	end
+	return false
+end
+
+-- ==================== CẤU HÌNH ====================
+
+local WEAR_DELAY = 0.45
+local ACC_DELAY = 0.85
+local MAX_ROUNDS = 5
+local MAX_TRY_PER_ITEM = 3
+
+local BODY_KEYS = { "Torso", "RightArm", "LeftArm", "RightLeg", "LeftLeg", "Head" }
+local CLOTH_KEYS = { "Shirt", "Pants", "GraphicTShirt", "Face" }
+local ANIM_KEYS = {
+	"IdleAnimation", "WalkAnimation", "RunAnimation", "JumpAnimation",
+	"FallAnimation", "ClimbAnimation", "SwimAnimation", "MoodAnimation",
+}
+local LABELS = {
+	Torso = "Thân", RightArm = "Tay phải", LeftArm = "Tay trái",
+	RightLeg = "Chân phải", LeftLeg = "Chân trái", Head = "Đầu",
+	Shirt = "Áo", Pants = "Quần", GraphicTShirt = "Áo T-Shirt", Face = "Mặt",
+}
+local ALL_OPTS = { body = true, clothes = true, accs = true, anims = true, color = true }
+
+-- ==================== ĐỌC AVATAR ====================
+
+local function getDesc(plr, timeout)
+	local t0 = os.clock()
+	local limit = timeout or 5
+	while alive and os.clock() - t0 <= limit do
+		if not plr or (plr ~= LocalPlayer and not plr.Parent) then
+			return nil
+		end
+		local char = plr.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			local ok, d = pcall(hum.GetAppliedDescription, hum)
+			if ok and d then return d end
+		end
+		task.wait(0.2)
+	end
+	return nil
+end
+
+local function snapshot(plr)
+	local d = getDesc(plr, 8)
+	if not d then return nil end
+
+	local accs, accTypes = {}, {}
+	local okAcc, list = pcall(d.GetAccessories, d, true)
+	if okAcc and type(list) == "table" then
+		for _, acc in ipairs(list) do
+			local id = tonumber(acc.AssetId)
+			if id and id ~= 0 then
+				accs[id] = true
+				accTypes[id] = (acc.AccessoryType and acc.AccessoryType.Name) or "Accessory"
+			end
+		end
+	end
+
+	local body = table.create(#BODY_KEYS)
+	for i, k in ipairs(BODY_KEYS) do body[i] = tonumber(d[k]) or 0 end
+	local clothes = {}
+	for _, k in ipairs(CLOTH_KEYS) do clothes[k] = tonumber(d[k]) or 0 end
+	local anims = {}
+	for _, k in ipairs(ANIM_KEYS) do anims[k] = tonumber(d[k]) or 0 end
+
+	local color
+	local char = plr.Character
+	local bc = char and char:FindFirstChild("Body Colors")
+	if bc then
+		color = bc.HeadColor.Name
+	else
+		local okCol, brick = pcall(BrickColor.new, d.HeadColor)
+		color = okCol and brick.Name or nil
+	end
+
+	return { accs = accs, accTypes = accTypes, body = body, clothes = clothes, anims = anims, color = color }
+end
+
+local function signature(s)
+	local ids = {}
+	for id in pairs(s.accs) do ids[#ids + 1] = id end
+	table.sort(ids)
+	local parts = { table.concat(ids, ","), table.concat(s.body, ","), tostring(s.color or "") }
+	for _, k in ipairs(CLOTH_KEYS) do parts[#parts + 1] = tostring(s.clothes[k]) end
+	for _, k in ipairs(ANIM_KEYS) do parts[#parts + 1] = tostring(s.anims[k]) end
+	return table.concat(parts, "|")
+end
+
+local function waitSettled(timeout)
+	local t0, last, stable = os.clock(), nil, 0
+	local limit = timeout or 6
+	while alive and os.clock() - t0 < limit do
+		local s = snapshot(LocalPlayer)
+		if s then
+			local sig = signature(s)
+			if sig == last then
+				stable += 1
+				if stable >= 2 then return s end
+			else
+				last, stable = sig, 0
+			end
+		end
+		task.wait(0.35)
+	end
+	return alive and snapshot(LocalPlayer) or nil
+end
+
+local function serialize(s)
+	local list = {}
+	for id in pairs(s.accs) do list[#list + 1] = { id = id, t = s.accTypes[id] } end
+	return { accs = list, body = s.body, clothes = s.clothes, anims = s.anims, color = s.color }
+end
+
+local function deserialize(data)
+	local s = { accs = {}, accTypes = {}, body = {}, clothes = {}, anims = {}, color = data.color }
+	for _, a in ipairs(data.accs or {}) do
+		local id = tonumber(a.id)
+		if id then s.accs[id] = true; s.accTypes[id] = a.t end
+	end
+	for i = 1, #BODY_KEYS do s.body[i] = tonumber(data.body and data.body[i]) or 0 end
+	for _, k in ipairs(CLOTH_KEYS) do s.clothes[k] = tonumber(data.clothes and data.clothes[k]) or 0 end
+	for _, k in ipairs(ANIM_KEYS) do s.anims[k] = tonumber(data.anims and data.anims[k]) or 0 end
+	return s
+end
+
+-- ==================== KẾ HOẠCH & HÀNH ĐỘNG ====================
+
+local function sortedKeys(map)
+	local out = {}
+	for k in pairs(map) do out[#out + 1] = k end
+	table.sort(out)
+	return out
+end
+
+local function itemOk(it, mine)
+	if it.kind == "body" then return mine.body[it.idx] == it.id
+	elseif it.kind == "xbody" then return mine.body[it.idx] == 0
+	elseif it.kind == "cloth" then return mine.clothes[it.slot] == it.id
+	elseif it.kind == "xcloth" then return mine.clothes[it.slot] == 0
+	elseif it.kind == "acc" then return mine.accs[it.id] == true
+	elseif it.kind == "xacc" then return mine.accs[it.id] ~= true
+	elseif it.kind == "anim" then return mine.anims[it.slot] == it.id
+	elseif it.kind == "color" then return mine.color == it.id
+	end
+	return false
+end
+
+local function itemAction(it, mine)
+	if mine and itemOk(it, mine) then return "OK" end
+	if it.kind == "xacc" or it.kind == "xbody" or it.kind == "xcloth" then return "CỞI" end
+	if it.kind == "body" then return (mine and mine.body[it.idx] ~= 0) and "ĐỔI" or "MẶC" end
+	if it.kind == "cloth" then return (mine and mine.clothes[it.slot] ~= 0) and "ĐỔI" or "MẶC" end
+	if it.kind == "anim" then return (mine and mine.anims[it.slot] ~= 0) and "ĐỔI" or "MẶC" end
+	if it.kind == "color" then return "ĐỔI" end
+	return "MẶC"
+end
+
+-- Toàn bộ item của skin mục tiêu
+local function buildAllPlan(t, opts)
+	local plan = {}
+	if opts.body then
+		for i, k in ipairs(BODY_KEYS) do
+			local id = t.body[i]
+			if id ~= 0 then
+				table.insert(plan, { kind = "body", key = "body:" .. k, idx = i, id = id, label = LABELS[k] })
+			end
+		end
+	end
+	if opts.clothes then
+		for _, k in ipairs(CLOTH_KEYS) do
+			local id = t.clothes[k]
+			if id ~= 0 then
+				table.insert(plan, { kind = "cloth", key = "cloth:" .. k, slot = k, id = id, label = LABELS[k] })
+			end
+		end
+	end
+	if opts.accs then
+		for _, id in ipairs(sortedKeys(t.accs)) do
+			table.insert(plan, { kind = "acc", key = "acc:" .. id, id = id, label = (t.accTypes and t.accTypes[id]) or "Phụ kiện" })
+		end
+	end
+	if opts.anims then
+		for _, k in ipairs(ANIM_KEYS) do
+			local id = t.anims[k]
+			if id ~= 0 then
+				table.insert(plan, { kind = "anim", key = "anim:" .. k, slot = k, id = id, label = "Anim " .. (k:gsub("Animation", "")) })
+			end
+		end
+	end
+	if opts.color and t.color then
+		table.insert(plan, { kind = "color", key = "color:skin", id = t.color, label = "Màu da" })
+	end
+	return plan
+end
+
+-- Chỉ các item sắp trang bị / đổi / cởi so với skin hiện tại của mình
+local function buildDiffPlan(t, mine, opts)
+	if not mine then return buildAllPlan(t, opts) end
+	local plan, removals = {}, {}
+
+	if opts.body then
+		for i, k in ipairs(BODY_KEYS) do
+			local want, cur = t.body[i], mine.body[i]
+			if want ~= cur then
+				if want ~= 0 then
+					table.insert(plan, { kind = "body", key = "body:" .. k, idx = i, id = want, label = LABELS[k] })
+				else
+					table.insert(removals, { kind = "xbody", key = "body:" .. k, idx = i, id = cur, label = "Cởi " .. LABELS[k] })
+				end
+			end
+		end
+	end
+	if opts.clothes then
+		for _, k in ipairs(CLOTH_KEYS) do
+			local want, cur = t.clothes[k], mine.clothes[k]
+			if want ~= cur then
+				if want ~= 0 then
+					table.insert(plan, { kind = "cloth", key = "cloth:" .. k, slot = k, id = want, label = LABELS[k] })
+				else
+					table.insert(removals, { kind = "xcloth", key = "cloth:" .. k, slot = k, id = cur, label = "Cởi " .. LABELS[k] })
+				end
+			end
+		end
+	end
+	if opts.accs then
+		for _, id in ipairs(sortedKeys(t.accs)) do
+			if not mine.accs[id] then
+				table.insert(plan, { kind = "acc", key = "acc:" .. id, id = id, label = (t.accTypes and t.accTypes[id]) or "Phụ kiện" })
+			end
+		end
+		for _, id in ipairs(sortedKeys(mine.accs)) do
+			if not t.accs[id] then
+				table.insert(removals, { kind = "xacc", key = "xacc:" .. id, id = id, label = "Cởi " .. ((mine.accTypes and mine.accTypes[id]) or "Phụ kiện") })
+			end
+		end
+	end
+	if opts.anims then
+		for _, k in ipairs(ANIM_KEYS) do
+			local want = t.anims[k]
+			if want ~= 0 and mine.anims[k] ~= want then
+				table.insert(plan, { kind = "anim", key = "anim:" .. k, slot = k, id = want, label = "Anim " .. (k:gsub("Animation", "")) })
+			end
+		end
+	end
+	if opts.color and t.color and mine.color ~= t.color then
+		table.insert(plan, { kind = "color", key = "color:skin", id = t.color, label = "Màu da" })
+	end
+
+	for _, r in ipairs(removals) do table.insert(plan, r) end
+	return plan
+end
+
+-- Thứ tự thực thi khi Copy / Export toàn bộ
+local function collectActions(mine, t, opts)
+	local acts = {}
+	if opts.body then
+		for i, k in ipairs(BODY_KEYS) do
+			local want, cur = t.body[i], mine.body[i]
+			if want ~= cur then
+				table.insert(acts, { key = "body:" .. k, id = (want ~= 0) and want or cur, text = "đổi " .. LABELS[k], group = "body" })
+			end
+		end
+	end
+	if opts.accs then
+		for _, id in ipairs(sortedKeys(mine.accs)) do
+			if not t.accs[id] then
+				table.insert(acts, { key = "xacc:" .. id, id = id, delay = ACC_DELAY, text = "cởi phụ kiện " .. id, group = "extra" })
+			end
+		end
+	end
+	if opts.clothes then
+		for _, k in ipairs(CLOTH_KEYS) do
+			local want, cur = t.clothes[k], mine.clothes[k]
+			if want ~= cur then
+				table.insert(acts, {
+					key = "cloth:" .. k, id = (want ~= 0) and want or cur,
+					text = ((want == 0) and "cởi " or "mặc ") .. LABELS[k], group = "clothes",
+				})
+			end
+		end
+	end
+	if opts.accs then
+		for _, id in ipairs(sortedKeys(t.accs)) do
+			if not mine.accs[id] then
+				table.insert(acts, { key = "acc:" .. id, id = id, delay = ACC_DELAY, text = "mặc phụ kiện " .. id, group = "acc" })
+			end
+		end
+	end
+	if opts.anims then
+		for _, k in ipairs(ANIM_KEYS) do
+			local want = t.anims[k]
+			if want ~= 0 and mine.anims[k] ~= want then
+				table.insert(acts, { key = "anim:" .. k, id = want, text = "anim " .. k, group = "anim" })
+			end
+		end
+	end
+	if opts.color and t.color and mine.color ~= t.color then
+		table.insert(acts, { key = "color:skin", color = t.color, text = "đổi màu da (" .. t.color .. ")", group = "color" })
+	end
+	return acts
+end
+
+local GROUP_NAMES = {
+	body = "body", extra = "phụ kiện thừa", clothes = "áo/quần/mặt",
+	acc = "phụ kiện thiếu", anim = "anim", color = "màu da",
+}
+local function describeActs(acts)
+	local count, order = {}, { "body", "clothes", "acc", "extra", "anim", "color" }
+	for _, a in ipairs(acts) do count[a.group] = (count[a.group] or 0) + 1 end
+	local t = {}
+	for _, g in ipairs(order) do
+		if count[g] then table.insert(t, ("%s (%d)"):format(GROUP_NAMES[g], count[g])) end
+	end
+	return table.concat(t, ", ")
+end
+
+local function applyAvatar(getTarget, opts, grid, report, title)
+	report = report or function() end
+	local tries = {}
+
+	for round = 1, MAX_ROUNDS + 1 do
+		if not alive then return false, "Đã đóng giao diện" end
+		local target = getTarget()
+		if not target then return false, "Không đọc được avatar mục tiêu" end
+		local mine = waitSettled(6)
+		if not alive then return false, "Đã đóng giao diện" end
+		if not mine then return false, "Không đọc được avatar của bạn" end
+
+		local acts = collectActions(mine, target, opts)
+		local isLast = round > MAX_ROUNDS
+
+		if round == 1 then
+			grid:setSource(target, mine, opts, "diff", title)
+		else
+			local missingBox = false
+			for _, a in ipairs(acts) do
+				if not grid.boxes[a.key] then missingBox = true; break end
+			end
+			if missingBox then
+				grid:setSource(target, mine, opts, "diff", title)
+			else
+				grid:updateMine(mine, isLast)
+			end
+		end
+
+		if #acts == 0 then
+			return true, ("Khớp 100%% | %d item (lượt %d)"):format(#grid.allItems, round)
+		end
+		if isLast then
+			local msg = "Chưa khớp: " .. describeActs(acts)
+			warn("[AvatarStudio] " .. msg)
+			return false, msg
+		end
+
+		report(("Lượt %d/%d: lệch %d mục, đang bù..."):format(round, MAX_ROUNDS, #acts))
+		local attempted = 0
+		for _, a in ipairs(acts) do
+			if not alive then return false, "Đã đóng giao diện" end
+			tries[a.key] = (tries[a.key] or 0) + 1
+			if tries[a.key] <= MAX_TRY_PER_ITEM then
+				attempted += 1
+				grid:setState(a.key, "working")
+				report(("Lượt %d: %s"):format(round, a.text))
+				if a.color then
+					callRemote("ChangeBodyColor", a.color)
+					task.wait(0.4)
+				else
+					callRemote("Wear", a.id)
+					task.wait(a.delay or WEAR_DELAY)
+				end
+			else
+				grid:setState(a.key, "failed")
+			end
+		end
+		if attempted == 0 then
+			local msg = "Hết lượt thử: " .. describeActs(acts)
+			warn("[AvatarStudio] " .. msg)
+			return false, msg
+		end
+		task.wait(0.4)
+	end
+	return false, "Không xác định"
+end
+
+-- ==================== GIAO DIỆN: THEME & WIDGET ====================
+
+local C = {
+	bg = Color3.fromRGB(14, 15, 20),
+	panel = Color3.fromRGB(22, 24, 31),
+	panel2 = Color3.fromRGB(32, 35, 45),
+	stroke = Color3.fromRGB(50, 54, 68),
+	text = Color3.fromRGB(236, 238, 245),
+	sub = Color3.fromRGB(135, 143, 165),
+	accent = Color3.fromRGB(99, 102, 241),
+	green = Color3.fromRGB(46, 204, 113),
+	greenBg = Color3.fromRGB(26, 62, 44),
+	red = Color3.fromRGB(235, 87, 87),
+	redBg = Color3.fromRGB(66, 28, 30),
+	yellow = Color3.fromRGB(242, 201, 76),
+	amber = Color3.fromRGB(214, 146, 28),
+	remove = Color3.fromRGB(178, 58, 58),
+}
+
+local function new(class, props, children)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do
+		if k ~= "Parent" then o[k] = v end
+	end
+	for _, c in ipairs(children or {}) do c.Parent = o end
+	if props and props.Parent then o.Parent = props.Parent end
+	return o
+end
+
+local function corner(r) return new("UICorner", { CornerRadius = UDim.new(0, r or 8) }) end
+local function stroke(color, th)
+	return new("UIStroke", { Color = color or C.stroke, Thickness = th or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+end
+local function tween(o, props, t)
+	TweenService:Create(o, TweenInfo.new(t or 0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+local function mkLabel(props)
+	local l = new("TextLabel", {
+		BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 13,
+		TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, Text = "",
+	})
+	for k, v in pairs(props) do if k ~= "Parent" then l[k] = v end end
+	l.Parent = props.Parent
+	return l
+end
+
+local function mkButton(props, color)
+	color = color or C.panel2
+	local b = new("TextButton", {
+		AutoButtonColor = false, BackgroundColor3 = color, BorderSizePixel = 0,
+		Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.text, Text = "",
+	})
+	for k, v in pairs(props) do if k ~= "Parent" then b[k] = v end end
+	corner(8).Parent = b
+	local hoverColor = color:Lerp(Color3.new(1, 1, 1), 0.08)
+	b.MouseEnter:Connect(function() tween(b, { BackgroundColor3 = hoverColor }, 0.1) end)
+	b.MouseLeave:Connect(function() tween(b, { BackgroundColor3 = color }, 0.1) end)
+	b.Parent = props.Parent
+	return b
+end
+
+-- ==================== LOADER ẢNH & MODEL 3D (2 LUỒNG) ====================
+
+local activeWorkers = 0
+local MAX_WORKERS = 2
+local LOAD_GAP = 0.06
+local gui -- gán sau khi tạo ScreenGui
+
+local function runLoader()
+	while alive and activeWorkers < MAX_WORKERS and #loadQueue > 0 do
+		activeWorkers += 1
+		task.spawn(function()
+			while alive and #loadQueue > 0 do
+				local job = table.remove(loadQueue, 1)
+				if job and job.view.Parent and gui and job.view:IsDescendantOf(gui) then
+					pcall(job.fn)
+					if alive and #loadQueue > 0 then
+						task.wait(LOAD_GAP)
+					end
+				end
+			end
+			activeWorkers -= 1
+		end)
+	end
+end
+
+local function fetchModel(id)
+	if modelCache[id] ~= nil then return modelCache[id] end
+	local ok, objs = pcall(function() return game:GetObjects("rbxassetid://" .. id) end)
+	local model = false
+	if ok and type(objs) == "table" and objs[1] then
+		local root = objs[1]
+		local src = root:FindFirstChild("R15ArtistIntent") or root:FindFirstChild("R15Fixed") or root
+		local parts = {}
+		if src:IsA("BasePart") then table.insert(parts, src) end
+		for _, d in ipairs(src:GetDescendants()) do
+			if d:IsA("BasePart") then table.insert(parts, d) end
+		end
+		if #parts > 0 then
+			local m = Instance.new("Model")
+			for _, p in ipairs(parts) do
+				for _, d in ipairs(p:GetDescendants()) do
+					if d:IsA("JointInstance") or d:IsA("Constraint") or d:IsA("LuaSourceContainer") then
+						d:Destroy()
+					end
+				end
+				p.Anchored = true
+				p.Parent = m
+			end
+			model = m
+		end
+		for _, obj in ipairs(objs) do
+			pcall(function() obj:Destroy() end)
+		end
+	end
+	modelCache[id] = model
+	return model
+end
+
+local function queuePreview(view, thumb, id, want3D, page, scroll)
+	table.insert(loadQueue, {
+		view = view,
+		fn = function()
+			thumb.Image = ("rbxthumb://type=Asset&id=%d&w=150&h=150"):format(id)
+			local t0 = os.clock()
+			while alive and not thumb.IsLoaded and os.clock() - t0 < 1.5 and view.Parent do
+				task.wait(0.05)
+			end
+			if not alive or not want3D or not view.Parent then return end
+			local tpl = fetchModel(id)
+			if not alive or not tpl or not view.Parent then return end
+			local vp = new("ViewportFrame", {
+				Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = C.bg, BorderSizePixel = 0,
+				Ambient = Color3.fromRGB(165, 165, 175), LightColor = Color3.new(1, 1, 1),
+				LightDirection = Vector3.new(-1, -1, -0.6),
+			})
+			local m = tpl:Clone()
+			m.Parent = vp
+			local cf, size = m:GetBoundingBox()
+			local cam = Instance.new("Camera")
+			cam.FieldOfView = 40
+			cam.Parent = vp
+			vp.CurrentCamera = cam
+			vp.Parent = view
+			spinners[vp] = {
+				cam = cam,
+				center = cf.Position,
+				dist = math.max(size.X, size.Y, size.Z) * 2.2 + 0.5,
+				page = page,
+				scroll = scroll,
+			}
+		end,
+	})
+	runLoader()
+end
+
+-- ==================== GRID ITEM & BỘ LỌC SẮP MẶC ====================
+
+local function cleanup()
+	if not alive then return end
+	alive = false
+	busy = false
+	previewToken += 1
+	table.clear(loadQueue)
+	table.clear(spinners)
+	for _, mdl in pairs(modelCache) do
+		if mdl then pcall(function() mdl:Destroy() end) end
+	end
+	table.clear(modelCache)
+	for _, c in ipairs(conns) do
+		pcall(function() c:Disconnect() end)
+	end
+	table.clear(conns)
+end
+
+local setStatus
+
+local function makeBox(parent, it, order, onClick, page, scroll)
+	local frame = new("TextButton", {
+		Parent = parent, LayoutOrder = order, BackgroundColor3 = C.panel2, BorderSizePixel = 0,
+		Text = "", AutoButtonColor = false,
+	}, { corner(8) })
+	if onClick then frame.MouseButton1Click:Connect(function() onClick(it) end) end
+	local st = stroke(C.stroke, 1)
+	st.Parent = frame
+
+	local view = new("Frame", {
+		Parent = frame, Size = UDim2.new(1, -10, 0, 74), Position = UDim2.new(0, 5, 0, 5),
+		BackgroundColor3 = C.bg, BorderSizePixel = 0, ClipsDescendants = true,
+	}, { corner(6) })
+
+	if it.kind == "color" then
+		local okc, bcol = pcall(BrickColor.new, it.id)
+		view.BackgroundColor3 = okc and bcol.Color or C.bg
+	else
+		local thumb = new("ImageLabel", {
+			Parent = view, Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
+			Image = "", ScaleType = Enum.ScaleType.Fit,
+		})
+		local want3D = it.kind == "body" or it.kind == "xbody" or it.kind == "acc" or it.kind == "xacc"
+		queuePreview(view, thumb, it.id, want3D, page, scroll)
+	end
+
+	mkLabel({
+		Parent = frame, Text = it.label, Size = UDim2.new(1, -10, 0, 16), Position = UDim2.new(0, 5, 0, 84),
+		Font = Enum.Font.GothamBold, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	mkLabel({
+		Parent = frame, Text = tostring(it.id), Size = UDim2.new(1, -10, 0, 14), Position = UDim2.new(0, 5, 0, 102),
+		Font = Enum.Font.Code, TextSize = 10, TextColor3 = C.sub, TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+
+	local badge = mkLabel({
+		Parent = frame, Size = UDim2.new(0, 34, 0, 16), Position = UDim2.new(0, 8, 0, 8),
+		BackgroundTransparency = 0, BackgroundColor3 = C.accent, TextXAlignment = Enum.TextXAlignment.Center,
+		Font = Enum.Font.GothamBold, TextSize = 9, Visible = false, ZIndex = 4,
+	})
+	corner(6).Parent = badge
+
+	local idBtn = new("TextButton", {
+		Parent = frame, Size = UDim2.new(0, 26, 0, 16), Position = UDim2.new(1, -34, 0, 8),
+		BackgroundColor3 = Color3.fromRGB(20, 22, 30), BackgroundTransparency = 0.15, BorderSizePixel = 0,
+		Text = "ID", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.text,
+		AutoButtonColor = false, ZIndex = 4,
+	}, { corner(5), stroke(C.stroke, 1) })
+
+	local idResetTok = 0
+	idBtn.MouseButton1Click:Connect(function()
+		local val = tostring(it.id)
+		idResetTok += 1
+		local my = idResetTok
+		if copyToClipboard(val) then
+			idBtn.Text = "✓"
+			if setStatus then setStatus("[OK] Đã chép ID " .. val .. " (" .. it.label .. ")", C.green) end
+		else
+			if setStatus then setStatus("ID " .. it.label .. ": " .. val .. " (executor không hỗ trợ chép)", C.yellow) end
+		end
+		task.delay(0.8, function()
+			if alive and my == idResetTok and idBtn.Parent then idBtn.Text = "ID" end
+		end)
+	end)
+
+	local box = { frame = frame, state = "pending" }
+	function box.set(state, tag)
+		box.state = state
+		if state == "ok" then
+			tween(frame, { BackgroundColor3 = C.greenBg })
+			st.Color = C.green
+			badge.Visible = true; badge.Text = "OK"; badge.BackgroundColor3 = C.green
+		elseif state == "failed" then
+			tween(frame, { BackgroundColor3 = C.redBg })
+			st.Color = C.red
+			badge.Visible = true; badge.Text = "LỖI"; badge.BackgroundColor3 = C.red
+		elseif state == "working" then
+			tween(frame, { BackgroundColor3 = C.panel2 })
+			st.Color = C.yellow
+			badge.Visible = true; badge.Text = "..."; badge.BackgroundColor3 = C.amber
+		else
+			tween(frame, { BackgroundColor3 = C.panel2 })
+			st.Color = C.stroke
+			if tag and tag ~= "OK" then
+				badge.Visible = true
+				badge.Text = tag
+				if tag == "CỞI" then badge.BackgroundColor3 = C.remove
+				elseif tag == "ĐỔI" then badge.BackgroundColor3 = C.amber
+				else badge.BackgroundColor3 = C.accent end
+			else
+				badge.Visible = false
+			end
+		end
+	end
+	return box
+end
+
+local function createGrid(parent, page, defaultTitle, defaultMode, onItemClick)
+	local titleLbl = mkLabel({
+		Parent = parent, Text = defaultTitle, Size = UDim2.new(1, -152, 0, 22), Position = UDim2.new(0, 12, 0, 8),
+		Font = Enum.Font.GothamBold, TextSize = 13, TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	local progLbl = mkLabel({
+		Parent = parent, Size = UDim2.new(0, 134, 0, 22), Position = UDim2.new(1, -146, 0, 8),
+		TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C.sub, TextSize = 11,
+	})
+	local barBg = new("Frame", {
+		Parent = parent, Size = UDim2.new(1, -24, 0, 4), Position = UDim2.new(0, 12, 0, 33),
+		BackgroundColor3 = C.bg, BorderSizePixel = 0,
+	}, { corner(2) })
+	local bar = new("Frame", { Parent = barBg, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.green, BorderSizePixel = 0 }, { corner(2) })
+
+	local filterBar = new("Frame", {
+		Parent = parent, Size = UDim2.new(1, -24, 0, 24), Position = UDim2.new(0, 12, 0, 41),
+		BackgroundTransparency = 1,
+	})
+	local diffBtn = new("TextButton", {
+		Parent = filterBar, Size = UDim2.new(0, 108, 0, 22), Position = UDim2.new(0, 0, 0, 1),
+		BackgroundColor3 = C.panel2, BorderSizePixel = 0, AutoButtonColor = false,
+		Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text, Text = "Sắp mặc (0)",
+	}, { corner(6), stroke(C.stroke, 1) })
+	local allBtn = new("TextButton", {
+		Parent = filterBar, Size = UDim2.new(0, 92, 0, 22), Position = UDim2.new(0, 114, 0, 1),
+		BackgroundColor3 = C.panel2, BorderSizePixel = 0, AutoButtonColor = false,
+		Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.sub, Text = "Tất cả (0)",
+	}, { corner(6), stroke(C.stroke, 1) })
+	mkLabel({
+		Parent = filterBar, Size = UDim2.new(1, -212, 0, 22), Position = UDim2.new(0, 212, 0, 1),
+		TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C.sub, TextSize = 10,
+		Text = "Ô: mặc/cởi | ID: chép", TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+
+	local scroll = new("ScrollingFrame", {
+		Parent = parent, Size = UDim2.new(1, -16, 1, -76), Position = UDim2.new(0, 8, 0, 70),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = C.stroke,
+		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, {
+		new("UIGridLayout", { CellSize = UDim2.new(0, 114, 0, 126), CellPadding = UDim2.new(0, 8, 0, 8), SortOrder = Enum.SortOrder.LayoutOrder }),
+		new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 4) }),
+	})
+	local emptyLbl = mkLabel({
+		Parent = parent, Size = UDim2.new(1, -24, 0, 36), Position = UDim2.new(0, 12, 0.5, -8),
+		TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = C.sub, TextSize = 12, TextWrapped = true,
+		Text = "Chưa có item",
+	})
+
+	local g = {
+		boxes = {}, items = {}, sig = "", title = defaultTitle,
+		mode = defaultMode or "diff",
+		targetSnap = nil, mineSnap = nil, opts = ALL_OPTS,
+		allItems = {}, diffItems = {},
+	}
+
+	local function paintFilterButtons()
+		local isDiff = (g.mode == "diff")
+		tween(diffBtn, { BackgroundColor3 = isDiff and C.accent or C.panel2, TextColor3 = isDiff and C.text or C.sub }, 0.12)
+		tween(allBtn, { BackgroundColor3 = (not isDiff) and C.accent or C.panel2, TextColor3 = (not isDiff) and C.text or C.sub }, 0.12)
+		diffBtn.Text = ("Sắp mặc (%d)"):format(#g.diffItems)
+		allBtn.Text = ("Tất cả (%d)"):format(#g.allItems)
+	end
+
+	local function setProgress(ok, total)
+		if g.mode == "diff" and g.targetSnap and #g.allItems > 0 and #g.diffItems == 0 then
+			progLbl.Text = "Khớp 100%"
+			tween(bar, { Size = UDim2.new(1, 0, 1, 0) }, 0.25)
+			return
+		end
+		progLbl.Text = total > 0 and ("Xong %d/%d item"):format(ok, total) or ""
+		tween(bar, { Size = UDim2.new(total > 0 and ok / total or 0, 0, 1, 0) }, 0.25)
+	end
+
+	function g:clear(text)
+		for _, b in pairs(self.boxes) do b.frame:Destroy() end
+		self.boxes, self.items, self.sig = {}, {}, ""
+		self.targetSnap, self.mineSnap, self.allItems, self.diffItems = nil, nil, {}, {}
+		titleLbl.Text = self.title
+		emptyLbl.Text = text or "Chưa có item"
+		emptyLbl.Visible = true
+		paintFilterButtons()
+		setProgress(0, 0)
+	end
+
+	function g:setItems(items, title)
+		if title then self.title = title end
+		titleLbl.Text = ("%s (%d)"):format(self.title, #items)
+		local keys = table.create(#items + 1)
+		keys[1] = self.mode
+		for i, it in ipairs(items) do keys[i + 1] = it.key .. "=" .. tostring(it.id) end
+		local sig = table.concat(keys, ";")
+		if sig == self.sig then return end
+		for _, b in pairs(self.boxes) do b.frame:Destroy() end
+		self.boxes, self.items, self.sig = {}, items, sig
+		if #items == 0 then
+			emptyLbl.Visible = true
+			if self.mode == "diff" and self.targetSnap and #self.allItems > 0 then
+				emptyLbl.Text = "Avatar đã khớp 100% — bấm 'Tất cả' để xem từng món"
+			else
+				emptyLbl.Text = "Không có item nào"
+			end
+		else
+			emptyLbl.Visible = false
+		end
+		for i, it in ipairs(items) do
+			self.boxes[it.key] = makeBox(scroll, it, i, onItemClick and function(item) onItemClick(item, self) end, page, scroll)
+		end
+		setProgress(0, #items)
+	end
+
+	function g:setState(key, state)
+		local b = self.boxes[key]
+		if b then b.set(state) end
+	end
+
+	function g:refresh(mine, final)
+		local okCount = 0
+		for _, it in ipairs(self.items) do
+			local b = self.boxes[it.key]
+			if mine and itemOk(it, mine) then
+				okCount += 1
+				if b then b.set("ok") end
+			elseif b then
+				if final then
+					b.set("failed")
+				elseif b.state ~= "failed" then
+					b.set("pending", itemAction(it, mine))
+				end
+			end
+		end
+		setProgress(okCount, #self.items)
+	end
+
+	function g:setSource(target, mine, opts, forceMode, title)
+		if title then self.title = title end
+		self.targetSnap = target
+		self.mineSnap = mine
+		self.opts = opts or ALL_OPTS
+		if forceMode then self.mode = forceMode end
+		self.allItems = buildAllPlan(target, self.opts)
+		self.diffItems = buildDiffPlan(target, mine, self.opts)
+		paintFilterButtons()
+		self:setItems((self.mode == "diff") and self.diffItems or self.allItems, self.title)
+		self:refresh(mine, false)
+	end
+
+	function g:updateMine(mine, final)
+		self.mineSnap = mine
+		if self.targetSnap then
+			self.diffItems = buildDiffPlan(self.targetSnap, mine, self.opts)
+		end
+		paintFilterButtons()
+		self:refresh(mine, final)
+	end
+
+	local function switchMode(newMode)
+		if busy then return end
+		if self.mode == newMode then return end
+		self.mode = newMode
+		if self.targetSnap then
+			self.diffItems = buildDiffPlan(self.targetSnap, self.mineSnap, self.opts)
+			paintFilterButtons()
+			self:setItems((self.mode == "diff") and self.diffItems or self.allItems, self.title)
+			self:refresh(self.mineSnap, false)
+		else
+			paintFilterButtons()
+		end
+	end
+
+	diffBtn.MouseButton1Click:Connect(function() switchMode("diff") end)
+	allBtn.MouseButton1Click:Connect(function() switchMode("all") end)
+
+	paintFilterButtons()
+	return g
+end
+
+-- ==================== CỬA SỔ CHÍNH ====================
+
+local W, H = 660, 470
+local guiParent = getGuiParent()
+local old = guiParent:FindFirstChild("AvatarStudioGui")
+if old then old:Destroy() end
+
+gui = new("ScreenGui", { Name = "AvatarStudioGui", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = guiParent })
+table.insert(conns, gui.Destroying:Connect(cleanup))
+
+local main = new("Frame", {
+	Parent = gui, Size = UDim2.new(0, W, 0, H), Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2),
+	BackgroundColor3 = C.bg, BorderSizePixel = 0, ClipsDescendants = true,
+}, { corner(12), stroke(C.stroke, 1) })
+
+local header = new("Frame", { Parent = main, Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = C.panel, BorderSizePixel = 0 }, { corner(12) })
+new("Frame", { Parent = header, Size = UDim2.new(1, 0, 0, 12), Position = UDim2.new(0, 0, 1, -12), BackgroundColor3 = C.panel, BorderSizePixel = 0 })
+new("Frame", {
+	Parent = header, Size = UDim2.new(0, 8, 0, 8), Position = UDim2.new(0, 16, 0.5, -4),
+	BackgroundColor3 = C.accent, BorderSizePixel = 0,
+}, { corner(4) })
+mkLabel({ Parent = header, Text = "Avatar Studio", Size = UDim2.new(0, 120, 1, 0), Position = UDim2.new(0, 32, 0, 0), Font = Enum.Font.GothamBold, TextSize = 15 })
+mkLabel({
+	Parent = header, Text = hasRemotes() and "Brookhaven | sẵn sàng" or "Không phải Brookhaven | chỉ Import",
+	Size = UDim2.new(0, 260, 1, 0), Position = UDim2.new(0, 148, 0, 0), TextSize = 11, TextColor3 = C.sub,
+})
+local minBtn = mkButton({ Parent = header, Size = UDim2.new(0, 30, 0, 28), Position = UDim2.new(1, -74, 0.5, -14), Text = "-", TextSize = 16 }, C.panel2)
+local closeBtn = mkButton({ Parent = header, Size = UDim2.new(0, 30, 0, 28), Position = UDim2.new(1, -38, 0.5, -14), Text = "X", TextSize = 12 }, Color3.fromRGB(150, 45, 52))
+
+local body = new("Frame", { Parent = main, Size = UDim2.new(1, 0, 1, -44), Position = UDim2.new(0, 0, 0, 44), BackgroundTransparency = 1 })
+
+local tabBar = new("Frame", { Parent = body, Size = UDim2.new(1, -24, 0, 34), Position = UDim2.new(0, 12, 0, 6), BackgroundTransparency = 1 })
+local indicator = new("Frame", {
+	Parent = tabBar, Size = UDim2.new(0, 150, 0, 2), Position = UDim2.new(0, 0, 1, -2),
+	BackgroundColor3 = C.accent, BorderSizePixel = 0,
+}, { corner(1) })
+
+local statusLbl = mkLabel({
+	Parent = body, Size = UDim2.new(1, -24, 0, 26), Position = UDim2.new(0, 12, 1, -34),
+	BackgroundTransparency = 0, BackgroundColor3 = C.panel, TextSize = 12, TextColor3 = C.sub,
+	Text = "Sẵn sàng", TextTruncate = Enum.TextTruncate.AtEnd,
+})
+corner(6).Parent = statusLbl
+new("UIPadding", { Parent = statusLbl, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+
+setStatus = function(text, color)
+	if not alive then return end
+	statusLbl.Text = text
+	statusLbl.TextColor3 = color or C.sub
+end
+
+local function finishStatus(ok, success, msg)
+	if not ok then setStatus("Lỗi: " .. tostring(success), C.red)
+	elseif success then setStatus("[OK] " .. msg, C.green)
+	else setStatus("[!] " .. msg, C.yellow) end
+end
+
+local function wearSingle(it, grid)
+	if busy then setStatus("Đang chạy, đợi xong đã...", C.yellow) return end
+	if not hasRemotes() then setStatus("Vào Brookhaven rồi mới mặc được", C.red) return end
+	busy = true
+	local isRemove = (it.kind == "xacc" or it.kind == "xbody" or it.kind == "xcloth")
+	task.spawn(function()
+		local mine = snapshot(LocalPlayer)
+		if not alive then busy = false; return end
+		if mine and itemOk(it, mine) then
+			grid:updateMine(mine)
+			setStatus(it.label .. " (" .. tostring(it.id) .. (isRemove and ") đã cởi rồi" or ") đã mặc rồi"), C.sub)
+			busy = false
+			return
+		end
+		grid:setState(it.key, "working")
+		setStatus((isRemove and "Đang cởi " or "Đang mặc ") .. it.label .. " (" .. tostring(it.id) .. ")...", C.text)
+		if it.kind == "color" then
+			callRemote("ChangeBodyColor", it.id)
+		else
+			callRemote("Wear", it.id)
+		end
+		task.wait(0.4)
+		mine = waitSettled(5)
+		local ok = mine ~= nil and itemOk(it, mine)
+		if alive then
+			if mine then grid:updateMine(mine) end
+			if ok then
+				setStatus("[OK] Đã " .. (isRemove and "cởi " or "mặc ") .. it.label .. " (" .. tostring(it.id) .. ")", C.green)
+			else
+				grid:setState(it.key, "failed")
+				setStatus("[!] Không " .. (isRemove and "cởi" or "mặc") .. " được " .. it.label .. " (" .. tostring(it.id) .. ")", C.yellow)
+			end
+		end
+		busy = false
+	end)
+end
+
+local pages, tabBtns = {}, {}
+local function makePage()
+	local p = new("Frame", {
+		Parent = body, Size = UDim2.new(1, -24, 1, -88), Position = UDim2.new(0, 12, 0, 46),
+		BackgroundTransparency = 1, Visible = false,
+	})
+	local left = new("Frame", { Parent = p, Size = UDim2.new(0, 224, 1, 0), BackgroundColor3 = C.panel, BorderSizePixel = 0 }, { corner(10) })
+	local right = new("Frame", {
+		Parent = p, Size = UDim2.new(1, -234, 1, 0), Position = UDim2.new(0, 234, 0, 0),
+		BackgroundColor3 = C.panel, BorderSizePixel = 0,
+	}, { corner(10) })
+	table.insert(pages, p)
+	return p, left, right
+end
+
+local function selectTab(i)
+	for j, p in ipairs(pages) do p.Visible = (j == i) end
+	for j, b in ipairs(tabBtns) do tween(b, { TextColor3 = (j == i) and C.text or C.sub }, 0.12) end
+	tween(indicator, { Position = UDim2.new(0, (i - 1) * 158, 1, -2) }, 0.2)
+end
+
+for i, name in ipairs({ "Copy Skin", "Lưu / Trang bị skin" }) do
+	local b = new("TextButton", {
+		Parent = tabBar, Size = UDim2.new(0, 150, 1, -2), Position = UDim2.new(0, (i - 1) * 158, 0, 0),
+		BackgroundTransparency = 1, Text = name, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.sub,
+	})
+	b.MouseButton1Click:Connect(function() selectTab(i) end)
+	tabBtns[i] = b
+end
+
+-- ==================== TAB 1: COPY SKIN ====================
+
+local page1, left1, right1 = makePage()
+local grid1 = createGrid(right1, page1, "Item sẽ copy", hasRemotes() and "diff" or "all", wearSingle)
+grid1:clear("Chọn 1 người chơi để xem đồ sắp mặc")
+
+mkLabel({ Parent = left1, Text = "NGƯỜI CHƠI", Size = UDim2.new(1, -24, 0, 16), Position = UDim2.new(0, 12, 0, 12), TextSize = 10, TextColor3 = C.sub, Font = Enum.Font.GothamBold })
+
+local ddBtn = mkButton({ Parent = left1, Size = UDim2.new(1, -66, 0, 32), Position = UDim2.new(0, 12, 0, 32) }, C.panel2)
+local ddText = mkLabel({
+	Parent = ddBtn, Text = "Chọn người chơi...", Size = UDim2.new(1, -32, 1, 0), Position = UDim2.new(0, 10, 0, 0),
+	TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd,
+})
+mkLabel({ Parent = ddBtn, Text = "v", Size = UDim2.new(0, 20, 1, 0), Position = UDim2.new(1, -24, 0, 0), TextSize = 9, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Center })
+local refreshBtn = mkButton({ Parent = left1, Size = UDim2.new(0, 42, 0, 32), Position = UDim2.new(1, -54, 0, 32), Text = "Mới", TextSize = 12 }, C.panel2)
+
+mkLabel({ Parent = left1, Text = "COPY NHỮNG PHẦN (bỏ tick = bỏ qua)", Size = UDim2.new(1, -24, 0, 16), Position = UDim2.new(0, 12, 0, 78), TextSize = 10, TextColor3 = C.sub, Font = Enum.Font.GothamBold })
+
+local opts1 = { body = true, clothes = true, accs = true, anims = true, color = true }
+local selected = nil
+
+local function previewSelected()
+	if busy then return end
+	previewToken += 1
+	local my = previewToken
+	if not selected or not selected.Parent then
+		grid1:clear("Chọn 1 người chơi để xem đồ sắp mặc")
+		return
+	end
+	local target = selected
+	setStatus("Đang đọc avatar của " .. target.DisplayName .. "...")
+	task.spawn(function()
+		local t = snapshot(target)
+		if my ~= previewToken or not alive or busy then return end
+		if not t then
+			grid1:clear("Không đọc được avatar")
+			setStatus("Không đọc được avatar của " .. target.DisplayName, C.red)
+			return
+		end
+		local mine = snapshot(LocalPlayer)
+		if my ~= previewToken or not alive or busy then return end
+		grid1:setSource(t, mine, opts1, nil, "Item của " .. target.DisplayName)
+		setStatus(("Đã đọc %s | Sắp mặc: %d | Tổng: %d — bấm 1 ô để lấy lẻ"):format(target.DisplayName, #grid1.diffItems, #grid1.allItems))
+	end)
+end
+
+local toggleDefs = {
+	{ "body", "Body (thân, tay, chân, đầu)" },
+	{ "clothes", "Áo, quần, T-Shirt, mặt" },
+	{ "accs", "Phụ kiện (mũ, tóc, ...)" },
+	{ "anims", "Animation" },
+	{ "color", "Màu da" },
+}
+for i, def in ipairs(toggleDefs) do
+	local key, text = def[1], def[2]
+	local row = new("TextButton", {
+		Parent = left1, Size = UDim2.new(1, -24, 0, 28), Position = UDim2.new(0, 12, 0, 98 + (i - 1) * 32),
+		BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+	})
+	local box = new("Frame", {
+		Parent = row, Size = UDim2.new(0, 18, 0, 18), Position = UDim2.new(0, 2, 0.5, -9),
+		BackgroundColor3 = C.accent, BorderSizePixel = 0,
+	}, { corner(5), stroke(C.stroke) })
+	local dot = new("Frame", {
+		Parent = box, Size = UDim2.new(0, 8, 0, 8), Position = UDim2.new(0.5, -4, 0.5, -4),
+		BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Visible = true,
+	}, { corner(2) })
+	mkLabel({ Parent = row, Text = text, Size = UDim2.new(1, -30, 1, 0), Position = UDim2.new(0, 30, 0, 0), TextSize = 12 })
+	row.MouseButton1Click:Connect(function()
+		if busy then return end
+		opts1[key] = not opts1[key]
+		tween(box, { BackgroundColor3 = opts1[key] and C.accent or C.bg })
+		dot.Visible = opts1[key]
+		previewSelected()
+	end)
+end
+
+local copyBtn = mkButton({
+	Parent = left1, Size = UDim2.new(1, -24, 0, 40), Position = UDim2.new(0, 12, 1, -52),
+	Text = "COPY SKIN", TextSize = 14,
+}, C.accent)
+
+local ddList = new("ScrollingFrame", {
+	Parent = left1, Size = UDim2.new(1, -24, 0, 0), Position = UDim2.new(0, 12, 0, 68),
+	BackgroundColor3 = C.panel2, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.stroke,
+	ZIndex = 10, Visible = false, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, {
+	corner(8), stroke(C.stroke),
+	new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }),
+	new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }),
+})
+local ddOpen = false
+local ddCount = 0
+
+local function setDropdown(open)
+	ddOpen = open
+	ddList.Visible = open
+	ddList.Size = UDim2.new(1, -24, 0, math.clamp(ddCount * 30 + 8, 38, 200))
+end
+
+local function rebuildDropdown()
+	if not alive then return end
+	for _, c in ipairs(ddList:GetChildren()) do
+		if c:IsA("GuiObject") then c:Destroy() end
+	end
+	local list = Players:GetPlayers()
+	table.sort(list, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
+	ddCount = 0
+	for _, p in ipairs(list) do
+		if p ~= LocalPlayer then
+			ddCount += 1
+			local b = mkButton({ Parent = ddList, Size = UDim2.new(1, 0, 0, 28), LayoutOrder = ddCount, ZIndex = 11 }, C.panel2)
+			mkLabel({
+				Parent = b, Text = p.DisplayName .. "  @" .. p.Name, Size = UDim2.new(1, -16, 1, 0), Position = UDim2.new(0, 8, 0, 0),
+				TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 12,
+			})
+			b.MouseButton1Click:Connect(function()
+				selected = p
+				ddText.Text = p.DisplayName .. "  @" .. p.Name
+				setDropdown(false)
+				previewSelected()
+			end)
+		end
+	end
+	if ddCount == 0 then
+		ddCount = 1
+		mkLabel({ Parent = ddList, Text = "Không có người chơi khác", Size = UDim2.new(1, 0, 0, 28), TextSize = 12, TextColor3 = C.sub, ZIndex = 11 })
+	end
+	if selected and not selected.Parent then
+		selected = nil
+		ddText.Text = "Chọn người chơi..."
+		previewSelected()
+	end
+	if ddOpen then setDropdown(true) end
+end
+
+ddBtn.MouseButton1Click:Connect(function()
+	if busy then return end
+	rebuildDropdown()
+	setDropdown(not ddOpen)
+end)
+
+refreshBtn.MouseButton1Click:Connect(function()
+	rebuildDropdown()
+	previewSelected()
+	setStatus("Đã làm mới danh sách (" .. math.max(0, #Players:GetPlayers() - 1) .. " người chơi)")
+end)
+
+table.insert(conns, Players.PlayerAdded:Connect(function() task.defer(rebuildDropdown) end))
+table.insert(conns, Players.PlayerRemoving:Connect(function() task.defer(rebuildDropdown) end))
+
+copyBtn.MouseButton1Click:Connect(function()
+	if busy then setStatus("Đang chạy, đợi xong đã...", C.yellow) return end
+	if not hasRemotes() then setStatus("Game này không có remote Wear (chỉ dùng trong Brookhaven)", C.red) return end
+	if not selected or not selected.Parent then setStatus("Chưa chọn người chơi", C.yellow) return end
+	busy = true
+	setDropdown(false)
+	copyBtn.Text = "ĐANG COPY..."
+	local target = selected
+	task.spawn(function()
+		local ok, success, msg = pcall(applyAvatar, function() return snapshot(target) end, opts1, grid1, function(t) setStatus(t, C.text) end, "Item của " .. target.DisplayName)
+		if alive then
+			finishStatus(ok, success, msg)
+			copyBtn.Text = "COPY SKIN"
+		end
+		busy = false
+	end)
+end)
+
+-- ==================== TAB 2: LƯU / TRANG BỊ SKIN ====================
+
+local page2, left2, right2 = makePage()
+local grid2 = createGrid(right2, page2, "Skin đã lưu", hasRemotes() and "diff" or "all", wearSingle)
+grid2:clear("Bấm IMPORT SKIN để lưu skin hiện tại")
+
+local SAVE_FILE = "AvatarStudio_Skins.json"
+local canFile = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+local genv = type(getgenv) == "function" and getgenv() or nil
+
+local function nextSlotNumber(list)
+	local maxN = 0
+	for _, s in ipairs(list) do
+		local n = tonumber(tostring(s.name or ""):match("^Skin #(%d+)"))
+		if n and n > maxN then maxN = n end
+	end
+	return maxN + 1
+end
+
+local function loadSlots()
+	local raw
+	if canFile then
+		local ok, data = pcall(function()
+			if isfile(SAVE_FILE) then return HttpService:JSONDecode(readfile(SAVE_FILE)) end
+			return nil
+		end)
+		raw = ok and data or nil
+	elseif genv then
+		raw = genv.AvatarStudioSlots
+	end
+	local slots = {}
+	for _, s in ipairs(type(raw) == "table" and raw or {}) do
+		if type(s) == "table" and type(s.data) == "table" then
+			table.insert(slots, { name = s.name, time = s.time, data = s.data, snap = deserialize(s.data) })
+		end
+	end
+	return slots
+end
+
+local function saveSlots(slots)
+	local raw = {}
+	for _, s in ipairs(slots) do table.insert(raw, { name = s.name, time = s.time, data = s.data }) end
+	if canFile then
+		if #raw == 0 then
+			if type(delfile) == "function" then
+				pcall(function() if isfile(SAVE_FILE) then delfile(SAVE_FILE) end end)
+			else
+				pcall(writefile, SAVE_FILE, "[]")
+			end
+		else
+			pcall(writefile, SAVE_FILE, HttpService:JSONEncode(raw))
+		end
+	elseif genv then
+		genv.AvatarStudioSlots = raw
+	end
+end
+
+local slots = loadSlots()
+
+local importBtn = mkButton({
+	Parent = left2, Size = UDim2.new(1, -24, 0, 40), Position = UDim2.new(0, 12, 0, 12),
+	Text = "IMPORT SKIN", TextSize = 14,
+}, C.accent)
+mkLabel({
+	Parent = left2, Size = UDim2.new(1, -24, 0, 44), Position = UDim2.new(0, 12, 0, 56),
+	TextSize = 11, TextColor3 = C.sub, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+	Text = canFile and "Lưu skin đang mặc ở game bất kỳ. Vào Brookhaven bấm EXPORT để mặc. Export xong tự xoá."
+		or "Executor không có writefile: skin chỉ lưu tạm trong phiên này.",
+})
+local slotList = new("ScrollingFrame", {
+	Parent = left2, Size = UDim2.new(1, -16, 1, -112), Position = UDim2.new(0, 8, 0, 104),
+	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.stroke,
+	CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, {
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }),
+	new("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 2) }),
+})
+
+local function previewSlot(slot, forceMode)
+	if busy then return end
+	task.spawn(function()
+		local mine = snapshot(LocalPlayer)
+		if alive and not busy then
+			grid2:setSource(slot.snap, mine, ALL_OPTS, forceMode, slot.name)
+		end
+	end)
+end
+
+local rebuildSlots
+
+local function exportSlot(slot)
+	if busy then setStatus("Đang chạy, đợi xong đã...", C.yellow) return end
+	if not hasRemotes() then setStatus("Vào Brookhaven rồi mới EXPORT được", C.red) return end
+	busy = true
+	task.spawn(function()
+		local ok, success, msg = pcall(applyAvatar, function() return slot.snap end, ALL_OPTS, grid2, function(t) setStatus(t, C.text) end, slot.name)
+		if ok and success then
+			local i = table.find(slots, slot)
+			if i then table.remove(slots, i) end
+			saveSlots(slots)
+			msg = msg .. " | đã xoá config"
+		elseif ok then
+			msg = msg .. " | giữ config để thử lại"
+		end
+		busy = false
+		if alive then
+			finishStatus(ok, success, msg)
+			rebuildSlots()
+		end
+	end)
+end
+
+rebuildSlots = function()
+	if not alive then return end
+	for _, c in ipairs(slotList:GetChildren()) do
+		if c:IsA("GuiObject") then c:Destroy() end
+	end
+	if #slots == 0 then
+		mkLabel({ Parent = slotList, Text = "Chưa có skin nào được lưu", Size = UDim2.new(1, 0, 0, 24), TextSize = 11, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Center })
+		return
+	end
+	for i, slot in ipairs(slots) do
+		local row = mkButton({ Parent = slotList, Size = UDim2.new(1, 0, 0, 64), LayoutOrder = i }, C.panel2)
+		mkLabel({ Parent = row, Text = slot.name, Size = UDim2.new(1, -16, 0, 16), Position = UDim2.new(0, 8, 0, 6), Font = Enum.Font.GothamBold, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd })
+		mkLabel({
+			Parent = row, Text = ("%d item | %s"):format(#buildAllPlan(slot.snap, ALL_OPTS), slot.time or ""),
+			Size = UDim2.new(1, -16, 0, 14), Position = UDim2.new(0, 8, 0, 22), TextSize = 10, TextColor3 = C.sub,
+		})
+		local exp = mkButton({ Parent = row, Size = UDim2.new(0.62, -10, 0, 22), Position = UDim2.new(0, 8, 0, 38), Text = "EXPORT", TextSize = 11 }, Color3.fromRGB(39, 140, 86))
+		local del = mkButton({ Parent = row, Size = UDim2.new(0.38, -6, 0, 22), Position = UDim2.new(0.62, 0, 0, 38), Text = "Xoá", TextSize = 11 }, Color3.fromRGB(120, 40, 46))
+		row.MouseButton1Click:Connect(function() previewSlot(slot) end)
+		exp.MouseButton1Click:Connect(function() exportSlot(slot) end)
+		del.MouseButton1Click:Connect(function()
+			if busy then return end
+			local idx = table.find(slots, slot)
+			if idx then table.remove(slots, idx) end
+			saveSlots(slots)
+			rebuildSlots()
+			grid2:clear("Đã xoá " .. slot.name)
+		end)
+	end
+end
+
+local placeName
+importBtn.MouseButton1Click:Connect(function()
+	if busy then setStatus("Đang chạy, đợi xong đã...", C.yellow) return end
+	busy = true
+	setStatus("Đang đọc skin hiện tại...")
+	task.spawn(function()
+		local s = snapshot(LocalPlayer)
+		if not alive then busy = false; return end
+		if s then
+			if not placeName then
+				local ok, info = pcall(MarketplaceService.GetProductInfo, MarketplaceService, game.PlaceId)
+				placeName = (ok and info and info.Name) or tostring(game.PlaceId)
+			end
+			local slot = {
+				name = ("Skin #%d | %s"):format(nextSlotNumber(slots), placeName),
+				time = os.date("%H:%M %d/%m"),
+				data = serialize(s),
+				snap = s,
+			}
+			table.insert(slots, slot)
+			saveSlots(slots)
+			busy = false
+			if alive then
+				rebuildSlots()
+				previewSlot(slot, "all")
+				setStatus(("[OK] Đã lưu %d item vào \"%s\""):format(#buildAllPlan(s, ALL_OPTS), slot.name), C.green)
+			end
+		else
+			busy = false
+			setStatus("Không đọc được skin của bạn", C.red)
+		end
+	end)
+end)
+
+rebuildSlots()
+
+-- ==================== KÉO THẢ / THU NHỎ / XOAY 3D / ĐÓNG ====================
+
+local dragging, dragTouch, dragStart, startPos = false, nil, nil, nil
+table.insert(conns, header.InputBegan:Connect(function(input)
+	local t = input.UserInputType
+	if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+		dragging = true
+		dragTouch = (t == Enum.UserInputType.Touch) and input or nil
+		dragStart = input.Position
+		startPos = main.Position
+	end
+end))
+table.insert(conns, UserInputService.InputChanged:Connect(function(input)
+	if not dragging then return end
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Touch then
+		if dragTouch ~= input then return end
+	elseif t ~= Enum.UserInputType.MouseMovement or dragTouch ~= nil then
+		return
+	end
+	local delta = input.Position - dragStart
+	main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+end))
+table.insert(conns, UserInputService.InputEnded:Connect(function(input)
+	if not dragging then return end
+	if dragTouch then
+		if input == dragTouch then dragging = false; dragTouch = nil end
+	elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = false
+	end
+end))
+
+local minToken = 0
+minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	minToken += 1
+	local my = minToken
+	if minimized then body.Visible = false end
+	tween(main, { Size = UDim2.new(0, W, 0, minimized and 44 or H) }, 0.2)
+	if not minimized then
+		task.delay(0.2, function()
+			if alive and not minimized and my == minToken then
+				body.Visible = true
+			end
+		end)
+	end
+	minBtn.Text = minimized and "+" or "-"
+end)
+
+-- Tự đồng bộ lại badge khi nhân vật respawn hoặc đổi đồ
+table.insert(conns, LocalPlayer.CharacterAdded:Connect(function()
+	task.delay(1.5, function()
+		if not alive or busy then return end
+		local mine = snapshot(LocalPlayer)
+		if not mine or not alive or busy then return end
+		if grid1.targetSnap then grid1:updateMine(mine) end
+		if grid2.targetSnap then grid2:updateMine(mine) end
+	end)
+end))
+
+-- Xoay model 3D giới hạn 30 FPS, bỏ qua tab ẩn / thu nhỏ / ô ngoài khung cuộn
+local lastSpin = 0
+table.insert(conns, RunService.RenderStepped:Connect(function()
+	if not alive or minimized then return end
+	local now = os.clock()
+	if now - lastSpin < (1 / 30) then return end
+	lastSpin = now
+	local a = now * 0.9
+	for vp, s in pairs(spinners) do
+		if not vp.Parent then
+			spinners[vp] = nil
+		elseif s.page.Visible then
+			local vpY, vpH = vp.AbsolutePosition.Y, vp.AbsoluteSize.Y
+			local scY, scH = s.scroll.AbsolutePosition.Y, s.scroll.AbsoluteSize.Y
+			if vpY + vpH >= scY and vpY <= scY + scH then
+				local off = Vector3.new(math.sin(a) * s.dist, s.dist * 0.3, math.cos(a) * s.dist)
+				s.cam.CFrame = CFrame.lookAt(s.center + off, s.center)
+			end
+		end
+	end
+end))
+
+closeBtn.MouseButton1Click:Connect(function()
+	cleanup()
+	gui:Destroy()
+end)
+
+rebuildDropdown()
+selectTab(hasRemotes() and 1 or 2)
