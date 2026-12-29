@@ -9738,11 +9738,17 @@ local built, buildErr = xpcall(function()
         end
         return nil
     end
+    local ICON_TRASH = "rbxassetid://7743873871"
+    local ICON_UNDO = "rbxassetid://7743874974"
+    local ICON_STAR = "rbxassetid://7734068321"
+    local ICON_RESIZE = "rbxassetid://7733992901"
+    local ICON_COPY = "rbxassetid://7733764083"
+
     task.spawn(function()
         local asset = loadHubIconAsset()
-        if not asset or not win.Gui or not win.Gui.Parent then return end
+        if not win.Gui or not win.Gui.Parent then return end
         local mf = win.Gui:FindFirstChildOfClass("Frame")
-        if mf then
+        if asset and mf then
             local ico = Instance.new("ImageLabel")
             ico.Name = "HubIcon"
             ico.Size = UDim2.fromOffset(26, 26)
@@ -9755,7 +9761,7 @@ local built, buildErr = xpcall(function()
             Instance.new("UICorner", ico).CornerRadius = UDim.new(0, 7)
         end
         local sp = win.Gui:FindFirstChild("LiveAvatarPanel")
-        if sp then
+        if asset and sp then
             local sIco = Instance.new("ImageLabel")
             sIco.Name = "SideIcon"
             sIco.Size = UDim2.fromOffset(20, 20)
@@ -9769,6 +9775,56 @@ local built, buildErr = xpcall(function()
             local st = sp:FindFirstChildOfClass("TextLabel")
             if st then st.Position = UDim2.fromOffset(34, 4) end
         end
+
+        for _, ch in ipairs(win.Gui:GetChildren()) do
+            if ch:IsA("TextButton") and ch.ZIndex == 50 then
+                ch:Destroy()
+            end
+        end
+        local UISfab = game:GetService("UserInputService")
+        local fab = Instance.new("ImageButton")
+        fab.Name = "LarpToggleFab"
+        fab.Size = UDim2.fromOffset(38, 38)
+        fab.Position = UDim2.new(0, 14, 0.5, -19)
+        fab.BackgroundColor3 = Color3.fromRGB(16, 17, 26)
+        fab.BorderSizePixel = 0
+        fab.Image = asset or "rbxassetid://92190299966310"
+        fab.ScaleType = Enum.ScaleType.Crop
+        fab.AutoButtonColor = false
+        fab.ZIndex = 60
+        fab.Parent = win.Gui
+        Instance.new("UICorner", fab).CornerRadius = UDim.new(0, 10)
+        local fabStroke = Instance.new("UIStroke", fab)
+        fabStroke.Color = Color3.fromRGB(98, 42, 210)
+        fabStroke.Thickness = 2.4
+        fabStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+        local fDrag, fMoved, fStart, fStartPos = false, false, nil, nil
+        fab.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                fDrag = true
+                fMoved = false
+                fStart = input.Position
+                fStartPos = fab.Position
+            end
+        end)
+        UISfab.InputChanged:Connect(function(input)
+            if not fDrag then return end
+            if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+                local d = input.Position - fStart
+                if d.Magnitude > 5 then fMoved = true end
+                fab.Position = UDim2.new(fStartPos.X.Scale, fStartPos.X.Offset + d.X, fStartPos.Y.Scale, fStartPos.Y.Offset + d.Y)
+            end
+        end)
+        UISfab.InputEnded:Connect(function(input)
+            if not fDrag then return end
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                fDrag = false
+                if not fMoved and mf then
+                    mf.Visible = not mf.Visible
+                end
+            end
+        end)
     end)
 
     local function nextOrder()
@@ -9787,77 +9843,60 @@ local built, buildErr = xpcall(function()
             local UIS = game:GetService("UserInputService")
             local RSvc2 = game:GetService("RunService")
             local cam = workspace.CurrentCamera
+            local mainScale = mainFrame:FindFirstChildOfClass("UIScale") or Instance.new("UIScale", mainFrame)
+            local sideScale
+            local baseW, baseH = 620, 440
+            mainFrame.Size = UDim2.fromOffset(baseW, baseH)
             local userSized = false
-            local savedSize = mainFrame.Size
-            local wasMinimized = false
-            local restoring = false
+            local savedScale = 1
+
+            local function applyScale(s)
+                s = math.clamp(s, 0.28, 1.35)
+                savedScale = s
+                mainScale.Scale = s
+                if sideScale then sideScale.Scale = s end
+            end
 
             local function fitViewport()
                 if userSized or not mainFrame.Parent then return end
                 cam = workspace.CurrentCamera
                 if not cam then return end
                 local vp = cam.ViewportSize
-                local reserveSide = vp.X >= 760 and 190 or 0
-                local w = math.clamp(math.floor((vp.X - reserveSide) * 0.56), 440, 620)
-                local h = math.clamp(math.floor(vp.Y * 0.62), 330, 460)
-                w = math.min(w, vp.X - 20 - reserveSide)
-                h = math.min(h, vp.Y - 32)
-                savedSize = UDim2.fromOffset(w, h)
-                if mainFrame.Size.Y.Offset > 52 then
-                    mainFrame.Size = savedSize
-                end
+                local sx = (vp.X - 40) / (baseW + 190)
+                local sy = (vp.Y - 40) / baseH
+                applyScale(math.clamp(math.min(sx, sy), 0.45, 1))
             end
             fitViewport()
             if cam then
                 cam:GetPropertyChangedSignal("ViewportSize"):Connect(fitViewport)
             end
 
-            mainFrame:GetPropertyChangedSignal("Size"):Connect(function()
-                local curH = mainFrame.Size.Y.Offset
-                if curH <= 52 then
-                    wasMinimized = true
-                elseif wasMinimized and not restoring then
-                    wasMinimized = false
-                    restoring = true
-                    task.delay(0.32, function()
-                        if mainFrame.Parent and mainFrame.Size.Y.Offset > 52 then
-                            mainFrame.Size = savedSize
-                        end
-                        restoring = false
-                    end)
-                end
-            end)
-
-            local grip = Instance.new("TextButton")
+            local grip = Instance.new("ImageButton")
             grip.Name = "ResizeGrip"
-            grip.Size = UDim2.fromOffset(22, 22)
+            grip.Size = UDim2.fromOffset(20, 20)
             grip.Position = UDim2.new(1, -22, 1, -22)
             grip.BackgroundTransparency = 1
-            grip.Text = "◢"
-            grip.TextColor3 = Color3.fromRGB(165, 155, 255)
-            grip.TextSize = 14
-            grip.Font = Enum.Font.GothamBold
+            grip.Image = ICON_RESIZE
+            grip.ImageColor3 = Color3.fromRGB(165, 155, 255)
+            grip.AutoButtonColor = false
             grip.ZIndex = 90
             grip.Parent = mainFrame
 
-            local resizing, startPos, startSize = false, nil, nil
+            local resizing, startPos, startScale = false, nil, 1
             grip.InputBegan:Connect(function(input)
                 if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
                     resizing = true
                     userSized = true
                     startPos = input.Position
-                    startSize = mainFrame.AbsoluteSize
+                    startScale = savedScale
                 end
             end)
             UIS.InputChanged:Connect(function(input)
                 if not resizing then return end
                 if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
                     local delta = input.Position - startPos
-                    local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
-                    local nw = math.clamp(startSize.X + delta.X, 460, vp.X - 16)
-                    local nh = math.clamp(startSize.Y + delta.Y, 340, vp.Y - 24)
-                    savedSize = UDim2.fromOffset(nw, nh)
-                    mainFrame.Size = savedSize
+                    local dScale = math.max(delta.X / baseW, delta.Y / baseH)
+                    applyScale(startScale + dScale)
                 end
             end)
             UIS.InputEnded:Connect(function(input)
@@ -9868,12 +9907,14 @@ local built, buildErr = xpcall(function()
 
             local sidePanel = Instance.new("Frame")
             sidePanel.Name = "LiveAvatarPanel"
-            sidePanel.Size = UDim2.fromOffset(204, 300)
+            sidePanel.Size = UDim2.fromOffset(178, baseH)
             sidePanel.BackgroundColor3 = Color3.fromRGB(16, 17, 24)
             sidePanel.BorderSizePixel = 0
             sidePanel.ClipsDescendants = true
             sidePanel.ZIndex = 20
             sidePanel.Parent = win.Gui
+            sideScale = Instance.new("UIScale", sidePanel)
+            sideScale.Scale = savedScale
             Instance.new("UICorner", sidePanel).CornerRadius = UDim.new(0, 14)
             local sideStroke = Instance.new("UIStroke", sidePanel)
             sideStroke.Color = Color3.fromRGB(115, 95, 255)
@@ -9910,15 +9951,15 @@ local built, buildErr = xpcall(function()
             liveWornLbl.TextSize = 10
             liveWornLbl.TextXAlignment = Enum.TextXAlignment.Left
 
-            local liveUndoBtn = Instance.new("TextButton", sidePanel)
-            liveUndoBtn.Size = UDim2.fromOffset(54, 16)
-            liveUndoBtn.Position = UDim2.new(1, -60, 1, -94)
+            local liveUndoBtn = Instance.new("ImageButton", sidePanel)
+            liveUndoBtn.Size = UDim2.fromOffset(20, 20)
+            liveUndoBtn.Position = UDim2.new(1, -28, 1, -96)
             liveUndoBtn.BackgroundColor3 = Color3.fromRGB(44, 48, 66)
             liveUndoBtn.BorderSizePixel = 0
-            liveUndoBtn.Text = "Hoàn tác"
-            liveUndoBtn.TextColor3 = Color3.fromRGB(236, 238, 245)
-            liveUndoBtn.Font = Enum.Font.GothamBold
-            liveUndoBtn.TextSize = 9
+            liveUndoBtn.Image = ICON_UNDO
+            liveUndoBtn.ImageColor3 = Color3.fromRGB(236, 238, 245)
+            liveUndoBtn.ScaleType = Enum.ScaleType.Fit
+            liveUndoBtn.AutoButtonColor = false
             Instance.new("UICorner", liveUndoBtn).CornerRadius = UDim.new(0, 5)
             liveUndoBtn.MouseButton1Click:Connect(function()
                 if #App.History > 0 and not App.Busy then
@@ -10129,15 +10170,15 @@ local built, buildErr = xpcall(function()
                     lbl.TextXAlignment = Enum.TextXAlignment.Center
                     lbl.TextTruncate = Enum.TextTruncate.AtEnd
 
-                    local del = Instance.new("TextButton", row)
-                    del.Size = UDim2.fromOffset(16, 16)
-                    del.Position = UDim2.new(1, -18, 0, 2)
+                    local del = Instance.new("ImageButton", row)
+                    del.Size = UDim2.fromOffset(18, 18)
+                    del.Position = UDim2.new(1, -20, 0, 2)
                     del.BackgroundColor3 = Color3.fromRGB(165, 52, 58)
                     del.BorderSizePixel = 0
-                    del.Text = "X"
-                    del.TextColor3 = Color3.new(1, 1, 1)
-                    del.Font = Enum.Font.GothamBold
-                    del.TextSize = 9
+                    del.Image = ICON_TRASH
+                    del.ImageColor3 = Color3.new(1, 1, 1)
+                    del.ScaleType = Enum.ScaleType.Fit
+                    del.AutoButtonColor = false
                     del.ZIndex = 4
                     Instance.new("UICorner", del).CornerRadius = UDim.new(0, 5)
 
@@ -10278,13 +10319,12 @@ local built, buildErr = xpcall(function()
                 if mp ~= lastMp or ms ~= lastMs then
                     lastMp, lastMs = mp, ms
                     local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
-                    local ph = math.clamp(ms.Y, 260, 460)
-                    local pw = 178
-                    local px = mp.X + ms.X + 10
-                    if px + pw > vp.X - 6 then
-                        px = math.max(6, mp.X - pw - 10)
+                    local gap = math.floor(8 * savedScale + 0.5)
+                    local scaledW = 178 * savedScale
+                    local px = mp.X + ms.X + gap
+                    if px + scaledW > vp.X - 4 then
+                        px = math.max(4, mp.X - scaledW - gap)
                     end
-                    sidePanel.Size = UDim2.fromOffset(pw, ph)
                     sidePanel.Position = UDim2.fromOffset(px, mp.Y)
                 end
 
@@ -10718,21 +10758,20 @@ local built, buildErr = xpcall(function()
         local badge = uiLabel({Parent = view, Size = UDim2.new(0, 34, 0, 15), Position = UDim2.new(0, 4, 1, -19), BackgroundTransparency = 0, BackgroundColor3 = C.accent, TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, TextSize = 9, Visible = false, ZIndex = 5})
         uiCorner(5).Parent = badge
 
-        local idBtn = uiNew("TextButton", {Parent = frame, Size = UDim2.new(0, 26, 0, 16), Position = UDim2.new(1, -34, 0, 8), BackgroundColor3 = Color3.fromRGB(20, 22, 30), BackgroundTransparency = 0.15, BorderSizePixel = 0, Text = "ID", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.text, AutoButtonColor = false, ZIndex = 5}, {uiCorner(5), uiStroke(C.stroke, 1)})
+        local idBtn = uiNew("ImageButton", {Parent = frame, Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 6), BackgroundColor3 = Color3.fromRGB(20, 22, 30), BackgroundTransparency = 0.15, BorderSizePixel = 0, Image = ICON_COPY, ImageColor3 = C.text, ScaleType = Enum.ScaleType.Fit, AutoButtonColor = false, ZIndex = 5}, {uiCorner(5), uiStroke(C.stroke, 1)})
         idBtn.MouseButton1Click:Connect(function()
             local val = tostring(it.id)
-            if copyFn then pcall(copyFn, val); idBtn.Text = "✓"; notify("Đã chép ID " .. val, "success")
+            if copyFn then pcall(copyFn, val); idBtn.ImageColor3 = C.green; notify("Đã chép ID " .. val, "success")
             else notify("ID: " .. val, "info") end
-            task.delay(0.8, function() if gridAlive and idBtn.Parent then idBtn.Text = "ID" end end)
+            task.delay(0.8, function() if gridAlive and idBtn.Parent then idBtn.ImageColor3 = C.text end end)
         end)
 
         if onStar then
             local starred = isStarred and isStarred(it) or false
-            local sBtn = uiNew("TextButton", {Parent = frame, Size = UDim2.new(0, 20, 0, 16), Position = UDim2.new(0, 8, 0, 8), BackgroundColor3 = Color3.fromRGB(20, 22, 30), BackgroundTransparency = 0.15, BorderSizePixel = 0, Text = starred and "★" or "☆", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = starred and C.yellow or C.sub, AutoButtonColor = false, ZIndex = 5}, {uiCorner(5), uiStroke(C.stroke, 1)})
+            local sBtn = uiNew("ImageButton", {Parent = frame, Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(0, 6, 0, 6), BackgroundColor3 = Color3.fromRGB(20, 22, 30), BackgroundTransparency = 0.15, BorderSizePixel = 0, Image = ICON_STAR, ImageColor3 = starred and C.yellow or C.sub, ScaleType = Enum.ScaleType.Fit, AutoButtonColor = false, ZIndex = 5}, {uiCorner(5), uiStroke(C.stroke, 1)})
             sBtn.MouseButton1Click:Connect(function()
                 local now = onStar(it)
-                sBtn.Text = now and "★" or "☆"
-                sBtn.TextColor3 = now and C.yellow or C.sub
+                sBtn.ImageColor3 = now and C.yellow or C.sub
             end)
         end
 
@@ -10969,6 +11008,21 @@ local built, buildErr = xpcall(function()
     local playerMap = {}
     local userQuery = ""
 
+    local function resolveInServer(p)
+        if not p or not p.Parent then return nil end
+        local desc = Catalog.playerDescription(p)
+        if desc then
+            return {
+                Id = p.UserId,
+                Name = p.Name,
+                DisplayName = p.DisplayName,
+                Description = desc,
+                Live = true,
+            }
+        end
+        return nil
+    end
+
     tCopy:CreateSection("1. Chọn người")
     local pDD = tCopy:CreateDropdown({
         Name = "Trong server",
@@ -10978,10 +11032,16 @@ local built, buildErr = xpcall(function()
             if p and p.Parent then
                 selectedPlayer = p
                 task.spawn(function()
-                    local ok, profile = pcall(App.resolve, tostring(p.UserId), function() return true end)
-                    if ok and profile then
+                    local profile = resolveInServer(p)
+                    if not profile then
+                        local ok, res = pcall(App.resolve, tostring(p.UserId), function() return true end)
+                        if ok and res then profile = res end
+                    end
+                    if profile then
                         lastProfile = profile
                         gridCopy:setItems(descToItems(profile.Description), tostring(profile.DisplayName or profile.Name))
+                    else
+                        notify("Không đọc được avatar của " .. tostring(p.DisplayName), "warning")
                     end
                 end)
             end
@@ -11008,6 +11068,7 @@ local built, buildErr = xpcall(function()
         Callback = function()
             if userQuery:match("^%s*$") then notify("Nhập tên hoặc ID trước", "warning") return end
             task.spawn(function()
+                selectedPlayer = nil
                 local ok, profile = pcall(App.resolve, userQuery, function() return true end)
                 if ok and profile then
                     lastProfile = profile
@@ -11032,17 +11093,26 @@ local built, buildErr = xpcall(function()
     tCopy:CreateButton({
         Name = "MẶC SKIN",
         Callback = function()
-            if lastProfile then applyProfileWithMode(lastProfile)
-            elseif selectedPlayer and selectedPlayer.Parent then
+            if selectedPlayer and selectedPlayer.Parent then
                 task.spawn(function()
-                    local ok, profile = pcall(App.resolve, tostring(selectedPlayer.UserId), function() return true end)
-                    if ok and profile then
+                    local profile = resolveInServer(selectedPlayer)
+                    if not profile then
+                        local ok, res = pcall(App.resolve, tostring(selectedPlayer.UserId), function() return true end)
+                        if ok and res then profile = res end
+                    end
+                    if profile then
                         lastProfile = profile
                         gridCopy:setItems(descToItems(profile.Description), tostring(profile.DisplayName or profile.Name))
                         applyProfileWithMode(profile)
+                    else
+                        notify("Không đọc được avatar trong server", "error")
                     end
                 end)
-            else notify("Chưa chọn ai", "warning") end
+            elseif lastProfile then
+                applyProfileWithMode(lastProfile)
+            else
+                notify("Chưa chọn ai", "warning")
+            end
         end,
     })
     tCopy:CreateButton({ Name = "Hoàn tác", Callback = function() pcall(App.undo) end })
