@@ -9850,11 +9850,15 @@ local built, buildErr = xpcall(function()
             local userSized = false
             local savedScale = 1
 
+            local sidePanel
+            local lastMp, lastMs = Vector2.new(-1, -1), Vector2.new(-1, -1)
             local function applyScale(s)
                 s = math.clamp(s, 0.28, 1.35)
                 savedScale = s
                 mainScale.Scale = s
                 if sideScale then sideScale.Scale = s end
+                if sidePanel then sidePanel.Size = UDim2.fromOffset(178, baseH) end
+                lastMp = Vector2.new(-1, -1)
             end
 
             local function fitViewport()
@@ -9905,7 +9909,7 @@ local built, buildErr = xpcall(function()
                 end
             end)
 
-            local sidePanel = Instance.new("Frame")
+            sidePanel = Instance.new("Frame")
             sidePanel.Name = "LiveAvatarPanel"
             sidePanel.Size = UDim2.fromOffset(178, baseH)
             sidePanel.BackgroundColor3 = Color3.fromRGB(16, 17, 24)
@@ -10186,16 +10190,46 @@ local built, buildErr = xpcall(function()
                         task.spawn(function()
                             local rem = RS:FindFirstChild("Remotes")
                             local wearR = rem and rem:FindFirstChild("Wear")
-                            if wearR then
-                                if wearR:IsA("RemoteFunction") then pcall(wearR.InvokeServer, wearR, it.id)
-                                else pcall(wearR.FireServer, wearR, it.id) end
+                            if modeChoice == "Brookhaven (Server)" and wearR then
+                                local function stillWorn(targetId)
+                                    local ch = lp.Character
+                                    local h = ch and ch:FindFirstChildOfClass("Humanoid")
+                                    if not h then return false end
+                                    local okD, d = pcall(h.GetAppliedDescription, h)
+                                    if not okD or not d then return false end
+                                    for _, k in ipairs({"Torso","RightArm","LeftArm","RightLeg","LeftLeg","Head","Shirt","Pants","GraphicTShirt","Face"}) do
+                                        if tonumber(d[k]) == targetId then return true end
+                                    end
+                                    local okA, accs = pcall(d.GetAccessories, d, true)
+                                    if okA and type(accs) == "table" then
+                                        for _, a in ipairs(accs) do
+                                            if tonumber(a.AssetId) == targetId then return true end
+                                        end
+                                    end
+                                    return false
+                                end
+                                local removed = false
+                                for attempt = 1, 3 do
+                                    if not sidePanel.Parent then break end
+                                    if wearR:IsA("RemoteFunction") then pcall(wearR.InvokeServer, wearR, it.id)
+                                    else pcall(wearR.FireServer, wearR, it.id) end
+                                    task.wait(0.85)
+                                    if not stillWorn(it.id) then removed = true; break end
+                                end
+                                if sidePanel.Parent then
+                                    refreshLiveAvatar()
+                                    if syncAllWornGrids then syncAllWornGrids() end
+                                end
                             else
                                 local okB, catIt = pcall(Catalog.byId, it.id)
                                 if okB and catIt then pcall(Catalog.edit, {catIt}, true) end
+                                task.delay(0.45, function()
+                                    if sidePanel.Parent then
+                                        refreshLiveAvatar()
+                                        if syncAllWornGrids then syncAllWornGrids() end
+                                    end
+                                end)
                             end
-                            task.delay(0.6, function()
-                                if sidePanel.Parent then refreshLiveAvatar() end
-                            end)
                         end)
                     end)
                 end
@@ -10302,7 +10336,6 @@ local built, buildErr = xpcall(function()
             local charAddedConn = lp.CharacterAdded:Connect(bindCharWatch)
 
             local liveConn
-            local lastMp, lastMs = Vector2.new(-1, -1), Vector2.new(-1, -1)
             liveConn = RSvc2.RenderStepped:Connect(function()
                 if not sidePanel.Parent then
                     if liveConn then liveConn:Disconnect() end
