@@ -64,9 +64,8 @@ local antiKillStateConn = nil
 local antiKillDiedConn = nil
 
 local bangData = {}
-local isAntiBangEscaping = false
-local antiBangEscapeUntil = 0
-local antiBangCooldownPerPlayer = {}
+local isAntiBangVoidActive = false
+local originalBangFallenHeight = -500
 local activeBangCamPart = nil
 local savedBangCamSubject = nil
 
@@ -101,7 +100,16 @@ local TOGGLE_TWEEN = TweenInfo.new(0.18, Enum.EasingStyle.Quad)
 local WINDOW_TWEEN = TweenInfo.new(0.2, Enum.EasingStyle.Quad)
 
 local function isMovementOverrideActive()
-	return isTeleporting or tpTeleportLock or tpDebounce or bangEnabled or isAntiBangEscaping or (os.clock() < tpLockUntil)
+	return isTeleporting or tpTeleportLock or tpDebounce or bangEnabled or isAntiBangVoidActive or (os.clock() < tpLockUntil)
+end
+
+local function getSafeFallenHeight()
+	local h = workspace.FallenPartsDestroyHeight
+	if type(h) == "number" and h == h then
+		lastKnownBallFallY = h
+		return h
+	end
+	return lastKnownBallFallY
 end
 
 local function isMoverObject(obj)
@@ -568,14 +576,6 @@ local function isBrookhavenBallLike(part, rootPos)
 	return false
 end
 
-local function getBallBaseFallY()
-	local h = workspace.FallenPartsDestroyHeight
-	if type(h) == "number" and h == h then
-		lastKnownBallFallY = h
-	end
-	return lastKnownBallFallY
-end
-
 local function boostSimulationRadius(enable)
 	if not hasSetHidden or not player then return end
 	if enable then
@@ -617,7 +617,7 @@ local function pinBallPart(part)
 			end
 		end
 
-		local pinY = math.clamp(getBallBaseFallY() + 45, -455, -120)
+		local pinY = math.clamp(getSafeFallenHeight() + 45, -455, -120)
 		data = {
 			CanCollide = part.CanCollide,
 			CanTouch = part.CanTouch,
@@ -861,7 +861,8 @@ local function runSpatialAntiScan(char, root)
 	pruneCollisionCache()
 end
 
-local function restoreAntiBangEscapeState(hum, oldSubject)
+-- ===== ANTI BANG VOID (-60000 studs, toi da 5s) =====
+local function restoreAntiBangVoidState(hum, oldSubject)
 	if activeBangCamPart and activeBangCamPart.Parent then
 		pcall(function() activeBangCamPart:Destroy() end)
 	end
@@ -876,6 +877,12 @@ local function restoreAntiBangEscapeState(hum, oldSubject)
 			elseif oldSubject then
 				camera.CameraSubject = oldSubject
 			end
+		end)
+	end
+
+	if not antiKillEnabled then
+		pcall(function()
+			workspace.FallenPartsDestroyHeight = originalBangFallenHeight
 		end)
 	end
 end
@@ -895,104 +902,94 @@ local function cleanExternalConstraints(char)
 	end
 end
 
-local function findClearEscapePos(char, originPos, awayDir)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { char }
-
-	local dist = 6.5
-	local hit = workspace:Raycast(originPos + Vector3.new(0, 1, 0), awayDir * dist, params)
-	if hit then
-		dist = math.max(2.0, hit.Distance - 1.5)
-	end
-	return originPos + (awayDir * dist) + Vector3.new(0, 0.5, 0)
-end
-
-local function runAntiBangEscape(attacker)
-	if isAntiBangEscaping then return end
-	local now = os.clock()
-	if attacker and (antiBangCooldownPerPlayer[attacker] or 0) > now then return end
-
+local function runAntiBangVoid(attacker)
+	if isAntiBangVoidActive then return end
 	local char = player and player.Character
 	local hrp = getRootPart(char)
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	if not hrp or not hum then return end
 
-	isAntiBangEscaping = true
-	antiBangEscapeUntil = now + 0.55
-	if attacker then
-		antiBangCooldownPerPlayer[attacker] = now + 2.2
-	end
-
+	isAntiBangVoidActive = true
 	cleanExternalConstraints(char)
 
 	camera = workspace.CurrentCamera
+	local savedCFrame = hrp.CFrame
 	savedBangCamSubject = camera and camera.CameraSubject
 
-	local anchor = Instance.new("Part")
-	anchor.Name = "AntiBangCamAnchor"
-	anchor.Size = Vector3.new(1, 1, 1)
-	anchor.CFrame = hrp.CFrame
-	anchor.Anchored = true
-	anchor.CanCollide = false
-	anchor.Transparency = 1
-	anchor.Parent = workspace
-	activeBangCamPart = anchor
+	local camPart = Instance.new("Part")
+	camPart.Name = "AntiBangCamAnchor"
+	camPart.Size = Vector3.new(1, 1, 1)
+	camPart.CFrame = savedCFrame
+	camPart.Anchored = true
+	camPart.CanCollide = false
+	camPart.Transparency = 1
+	camPart.Parent = workspace
+	activeBangCamPart = camPart
 
 	if camera and not viewTargetEnabled then
-		pcall(function() camera.CameraSubject = anchor end)
+		pcall(function()
+			camera.CameraType = Enum.CameraType.Custom
+			camera.CameraSubject = camPart
+		end)
 	end
 
-	local awayDir = Vector3.zero
-	local aRoot = attacker and getRootPart(attacker.Character)
-	if aRoot then
-		local delta = hrp.Position - aRoot.Position
-		awayDir = Vector3.new(delta.X, 0, delta.Z)
-	end
-	if awayDir.Magnitude < 0.05 then
-		awayDir = -hrp.CFrame.LookVector
-		awayDir = Vector3.new(awayDir.X, 0, awayDir.Z)
-	end
-	awayDir = awayDir.Magnitude > 0.05 and awayDir.Unit or Vector3.new(0, 0, -1)
-
-	local safePos = findClearEscapePos(char, hrp.Position, awayDir)
-	local lookTarget = aRoot and Vector3.new(aRoot.Position.X, safePos.Y, aRoot.Position.Z) or (safePos + awayDir)
+	originalBangFallenHeight = getSafeFallenHeight()
 	pcall(function()
-		if hum.SeatPart then tempDisableSeat(hum.SeatPart) end
-		hum.Sit = false
-		hum.PlatformStand = false
-		char:PivotTo(CFrame.lookAt(safePos, lookTarget))
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.AssemblyAngularVelocity = Vector3.zero
+		workspace.FallenPartsDestroyHeight = 0 / 0
 	end)
-	lastSafeCFrame = hrp.CFrame
 
-	setTrollStatus("ANTI BANG " .. (attacker and attacker.Name or ""))
+	setTrollStatus("ANTI BANG VOID " .. (attacker and attacker.Name or ""))
 
-	task.delay(0.28, function()
+	task.spawn(function()
+		local startTime = os.clock()
+		local voidCFrame = CFrame.new(savedCFrame.X, -60000, savedCFrame.Z)
+
+		while scriptActive and antiBangEnabled and (os.clock() - startTime) < 5 do
+			local aChar = attacker and attacker.Character
+			local aHum = aChar and aChar:FindFirstChildOfClass("Humanoid")
+			if not aChar or not aHum or aHum.Health <= 0 then
+				break
+			end
+
+			if hrp and hrp.Parent then
+				hrp.CFrame = voidCFrame
+				hrp.AssemblyLinearVelocity = Vector3.zero
+				hrp.AssemblyAngularVelocity = Vector3.zero
+			else
+				break
+			end
+			task.wait()
+		end
+
+		if hrp and hrp.Parent then
+			hrp.CFrame = savedCFrame
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end
+
 		local curChar = player and player.Character
 		local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
-		restoreAntiBangEscapeState(curHum or hum, savedBangCamSubject)
+		restoreAntiBangVoidState(curHum or hum, savedBangCamSubject)
 		savedBangCamSubject = nil
+
 		table.clear(bangData)
 		if scriptActive and antiBangEnabled then
 			setTrollStatus("ANTI BANG ON")
 		end
-		task.wait(0.2)
-		isAntiBangEscaping = false
+		task.wait(0.8)
+		isAntiBangVoidActive = false
 	end)
 end
 
 local function disconnectAntiBang()
 	if antiBangDescConn then antiBangDescConn:Disconnect() antiBangDescConn = nil end
 	table.clear(bangData)
-	table.clear(antiBangCooldownPerPlayer)
-	if isAntiBangEscaping then
+	if isAntiBangVoidActive then
 		local curChar = player and player.Character
 		local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
-		restoreAntiBangEscapeState(curHum, savedBangCamSubject)
+		restoreAntiBangVoidState(curHum, savedBangCamSubject)
 		savedBangCamSubject = nil
-		isAntiBangEscaping = false
+		isAntiBangVoidActive = false
 	end
 end
 
@@ -1020,14 +1017,7 @@ local function bindAntiBangEvents(char)
 	end)
 end
 
-local function getSafeFallenHeight()
-	local h = workspace.FallenPartsDestroyHeight
-	if type(h) == "number" and h == h then
-		return h
-	end
-	return -500
-end
-
+-- ===== ANTI KILL =====
 local function disconnectAntiKill()
 	if antiKillHealthConn then antiKillHealthConn:Disconnect() antiKillHealthConn = nil end
 	if antiKillStateConn then antiKillStateConn:Disconnect() antiKillStateConn = nil end
@@ -1047,12 +1037,12 @@ local function disconnectAntiKill()
 	end
 	savedBreakJointsOnDeath = nil
 
-	if originalKillFallenHeight ~= nil then
+	if originalKillFallenHeight ~= nil and not isAntiBangVoidActive then
 		pcall(function()
 			workspace.FallenPartsDestroyHeight = originalKillFallenHeight
 		end)
-		originalKillFallenHeight = nil
 	end
+	originalKillFallenHeight = nil
 
 	lastSafeHealth = nil
 	lastSafeMaxHealth = nil
@@ -1062,7 +1052,7 @@ local function disconnectAntiKill()
 end
 
 local function recoverFromVoidOnly(char, hum, forceVoid)
-	if not char or not hum or isAntiBangEscaping then return end
+	if not char or not hum or isAntiBangVoidActive then return end
 	local now = os.clock()
 	if not forceVoid and (antiKillRecovering or (now - lastAntiKillRecoverAt) < 0.15) then
 		return
@@ -1169,7 +1159,7 @@ local function bindAntiKillEvents(char)
 end
 
 local function applyAntiKill(hum)
-	if not hum or isAntiBangEscaping then return end
+	if not hum or isAntiBangVoidActive then return end
 	local char = hum.Parent
 	local hNow = workspace.FallenPartsDestroyHeight
 	if type(hNow) == "number" and hNow == hNow then
@@ -1942,7 +1932,6 @@ local function buildMenu()
 	table.insert(connections, Players.PlayerAdded:Connect(refreshTargets))
 	table.insert(connections, Players.PlayerRemoving:Connect(function(plr)
 		bangData[plr] = nil
-		antiBangCooldownPerPlayer[plr] = nil
 		if plr == selectedTargetPlayer then
 			if viewTargetEnabled then setViewEnabled(false) end
 			if bangEnabled then setBangEnabled(false) end
@@ -1954,8 +1943,11 @@ local function buildMenu()
 		lastCharacterRef = char
 		refreshPlayerCharCache()
 		table.clear(bangData)
-		restoreAntiBangEscapeState(nil, nil)
-		isAntiBangEscaping = false
+		if isAntiBangVoidActive then
+			restoreAntiBangVoidState(nil, savedBangCamSubject)
+			savedBangCamSubject = nil
+			isAntiBangVoidActive = false
+		end
 		task.wait(0.25)
 		if not scriptActive then return end
 		if antiFlingEnabled then bindAntiFlingEvents(char) end
@@ -2023,13 +2015,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	if isAntiBangEscaping and os.clock() >= antiBangEscapeUntil then
-		restoreAntiBangEscapeState(hum, savedBangCamSubject)
-		savedBangCamSubject = nil
-		isAntiBangEscaping = false
-	end
-
-	if antiBangEnabled and root and not isAntiBangEscaping and not bangEnabled then
+	if antiBangEnabled and root and not isAntiBangVoidActive and not bangEnabled then
 		local now = os.clock()
 		for _, plr in ipairs(Players:GetPlayers()) do
 			if plr ~= player and plr.Character then
@@ -2062,7 +2048,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 
 						if data.flips >= 4 then
 							table.clear(bangData)
-							runAntiBangEscape(plr)
+							runAntiBangVoid(plr)
 							break
 						end
 					else
