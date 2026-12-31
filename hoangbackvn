@@ -1982,12 +1982,15 @@ table.insert(connections, RunService.RenderStepped:Connect(function()
 
 	local targetPlr = selectedTargetPlayer
 	if not targetPlr or not targetPlr.Parent or not targetPlr.Character then return end
-	local tRoot = getRootPart(targetPlr.Character)
-	if not tRoot then return end
+	local tSubject = targetPlr.Character:FindFirstChildOfClass("Humanoid") or getRootPart(targetPlr.Character)
+	if not tSubject then return end
 
-	camera.CameraType = Enum.CameraType.Scriptable
-	local camPos = tRoot.Position - (tRoot.CFrame.LookVector * 12) + Vector3.new(0, 4.5, 0)
-	camera.CFrame = CFrame.lookAt(camPos, tRoot.Position + Vector3.new(0, 1.5, 0))
+	if camera.CameraType ~= Enum.CameraType.Custom then
+		camera.CameraType = Enum.CameraType.Custom
+	end
+	if camera.CameraSubject ~= tSubject then
+		camera.CameraSubject = tSubject
+	end
 end))
 
 table.insert(connections, RunService.Heartbeat:Connect(function(dt)
