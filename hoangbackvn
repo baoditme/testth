@@ -925,6 +925,7 @@ local function runAntiBangVoid(attacker)
 	camPart.Transparency = 1
 	camPart.Parent = workspace
 	activeBangCamPart = camPart
+	pcall(function() camPart:SetAttribute("Attacker", attacker and attacker.Name or "") end)
 
 	if camera and not viewTargetEnabled then
 		pcall(function()
@@ -1994,9 +1995,9 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 				if oHrp then
 					local rel = root.CFrame:PointToObjectSpace(oHrp.Position)
 					local dist = rel.Magnitude
-					local isBehind = dist < 6.5 and rel.Z > 0.2 and math.abs(rel.X) < 3.5 and math.abs(rel.Y) < 4
+					local isBangPos = dist < 6.5 and math.abs(rel.Z) < 6.0 and math.abs(rel.X) < 3.5 and math.abs(rel.Y) < 4
 
-					if isBehind then
+					if isBangPos then
 						local data = bangData[plr]
 						if not data then
 							data = { lastZ = rel.Z, lastDir = 0, flips = 0, windowStart = now }
