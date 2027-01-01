@@ -1304,21 +1304,41 @@ local function teleportToTargetOnce()
 	task.delay(0.25, function() tpDebounce = false end)
 end
 
+local antiSitEventConn = nil
 local function applyAntiSit(char, hum)
 	if not char or isMovementOverrideActive() then return end
 	hum = hum or char:FindFirstChildOfClass("Humanoid")
 	if not hum then return end
 
-	if hum.SeatPart then
-		tempDisableSeat(hum.SeatPart)
+	pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, false) end)
+	if not antiSitEventConn or not antiSitEventConn.Connected then
+		antiSitEventConn = hum.Seated:Connect(function(active, seat)
+			if antiSitEnabled and active then
+				if seat then tempDisableSeat(seat) end
+				hum.Sit = false
+				pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+				breakSeatWelds(char)
+			end
+		end)
+	end
+	if hum.SeatPart or hum.Sit then
+		if hum.SeatPart then tempDisableSeat(hum.SeatPart) end
 		hum.Sit = false
-		hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
 		breakSeatWelds(char)
 	end
 end
 
 local function restoreSeatState()
-	-- Giữ nguyên trạng thái Seated mặc định của Humanoid để không khóa ghế bình thường
+	if antiSitEventConn then
+		pcall(function() antiSitEventConn:Disconnect() end)
+		antiSitEventConn = nil
+	end
+	local char = player and player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end)
+	end
 end
 
 local function makeDraggable(dragHandle, targetFrame, onClickCallback)
@@ -1394,576 +1414,527 @@ end
 
 _G.__TpAntiHubCleanup = cleanupHub
 
+
 local function buildMenu()
-	local playerGui = player:WaitForChild("PlayerGui")
-	local old = playerGui:FindFirstChild("TeleportMenuGui")
-	if old then old:Destroy() end
+	local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/baoditme/libary/refs/heads/main/main"))()
+	if not Library then
+		warn("[hoangbackvn] Khong tai duoc RYZE UI Library")
+		return
+	end
 
-	local normalWidth, normalHeight = 640, 360
-	local compactWidth, compactHeight = 520, 310
-
-	local screenGui = Instance.new("ScreenGui")
-	screenGui.Name = "TeleportMenuGui"
-	screenGui.ResetOnSpawn = false
-	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	screenGui.Parent = playerGui
-
-	local toggleCircle = Instance.new("TextButton")
-	toggleCircle.Name = "ToggleCircle"
-	toggleCircle.Size = UDim2.new(0, 56, 0, 56)
-	toggleCircle.Position = UDim2.new(0, 22, 0.5, -28)
-	toggleCircle.BackgroundColor3 = Color3.fromRGB(28, 33, 52)
-	toggleCircle.Text = "⚡"
-	toggleCircle.TextColor3 = Color3.fromRGB(130, 185, 255)
-	toggleCircle.Font = Enum.Font.GothamBold
-	toggleCircle.TextSize = 24
-	toggleCircle.AutoButtonColor = false
-	toggleCircle.Parent = screenGui
-	Instance.new("UICorner", toggleCircle).CornerRadius = UDim.new(1, 0)
-
-	local circleStroke = Instance.new("UIStroke")
-	circleStroke.Color = Color3.fromRGB(115, 152, 255)
-	circleStroke.Thickness = 2
-	circleStroke.Transparency = 0.15
-	circleStroke.Parent = toggleCircle
-
-	local circleGrad = Instance.new("UIGradient")
-	circleGrad.Color = ColorSequence.new({
-		ColorSequenceKeypoint.new(0, Color3.fromRGB(44, 52, 82)),
-		ColorSequenceKeypoint.new(1, Color3.fromRGB(18, 22, 34))
-	})
-	circleGrad.Rotation = 135
-	circleGrad.Parent = toggleCircle
-
-	local mainFrame = Instance.new("Frame")
-	mainFrame.Name = "MainFrame"
-	mainFrame.Size = UDim2.new(0, normalWidth, 0, normalHeight)
-	mainFrame.Position = UDim2.new(0.5, -math.floor(normalWidth / 2), 0.5, -math.floor(normalHeight / 2))
-	mainFrame.BackgroundColor3 = Color3.fromRGB(19, 22, 32)
-	mainFrame.BorderSizePixel = 0
-	mainFrame.ClipsDescendants = true
-	mainFrame.Parent = screenGui
-	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 16)
-
-	local sizeConstraint = Instance.new("UISizeConstraint")
-	sizeConstraint.MinSize = Vector2.new(compactWidth, 48)
-	sizeConstraint.MaxSize = Vector2.new(960, 620)
-	sizeConstraint.Parent = mainFrame
-
-	local mainStroke = Instance.new("UIStroke")
-	mainStroke.Color = Color3.fromRGB(98, 134, 255)
-	mainStroke.Thickness = 1.4
-	mainStroke.Transparency = 0.35
-	mainStroke.Parent = mainFrame
-
-	local bgGrad = Instance.new("UIGradient")
-	bgGrad.Color = ColorSequence.new({
-		ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 35, 54)),
-		ColorSequenceKeypoint.new(1, Color3.fromRGB(14, 17, 25))
-	})
-	bgGrad.Rotation = 140
-	bgGrad.Parent = mainFrame
-
-	local header = Instance.new("Frame")
-	header.Size = UDim2.new(1, 0, 0, 48)
-	header.BackgroundColor3 = Color3.fromRGB(28, 33, 50)
-	header.BorderSizePixel = 0
-	header.ClipsDescendants = true
-	header.Parent = mainFrame
-	Instance.new("UICorner", header).CornerRadius = UDim.new(0, 16)
-
-	local headerBottomFix = Instance.new("Frame")
-	headerBottomFix.Size = UDim2.new(1, 0, 0, 16)
-	headerBottomFix.Position = UDim2.new(0, 0, 1, -16)
-	headerBottomFix.BackgroundColor3 = Color3.fromRGB(28, 33, 50)
-	headerBottomFix.BorderSizePixel = 0
-	headerBottomFix.ZIndex = 0
-	headerBottomFix.Parent = header
-
-	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(0, 220, 0, 22)
-	title.Position = UDim2.new(0, 14, 0, 4)
-	title.BackgroundTransparency = 1
-	title.Text = "⚡ TP & ANTI HUB"
-	title.TextColor3 = Color3.fromRGB(244, 248, 255)
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 14
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Parent = header
-
-	local ownerLabel = Instance.new("TextLabel")
-	ownerLabel.Name = "OwnerRainbowLabel"
-	ownerLabel.Size = UDim2.new(0, 220, 0, 16)
-	ownerLabel.Position = UDim2.new(0, 14, 0, 26)
-	ownerLabel.BackgroundTransparency = 1
-	ownerLabel.Text = "hoangvnback"
-	ownerLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-	ownerLabel.Font = Enum.Font.GothamBold
-	ownerLabel.TextSize = 11
-	ownerLabel.TextXAlignment = Enum.TextXAlignment.Left
-	ownerLabel.Parent = header
-
-	local rainbowGrad = Instance.new("UIGradient")
-	rainbowGrad.Color = ColorSequence.new({
-		ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 64, 64)),
-		ColorSequenceKeypoint.new(0.17, Color3.fromRGB(255, 165, 0)),
-		ColorSequenceKeypoint.new(0.33, Color3.fromRGB(255, 240, 64)),
-		ColorSequenceKeypoint.new(0.50, Color3.fromRGB(64, 255, 130)),
-		ColorSequenceKeypoint.new(0.67, Color3.fromRGB(64, 190, 255)),
-		ColorSequenceKeypoint.new(0.83, Color3.fromRGB(155, 95, 255)),
-		ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 75, 185))
-	})
-	rainbowGrad.Parent = ownerLabel
-
-	local rainbowAcc = 0
-	table.insert(connections, RunService.RenderStepped:Connect(function(dt)
-		if not scriptActive or not ownerLabel or not ownerLabel.Parent then return end
-		rainbowAcc += dt
-		if rainbowAcc >= 0.04 then
-			rainbowGrad.Offset = Vector2.new((rainbowGrad.Offset.X + rainbowAcc * 0.35) % 1, 0)
-			rainbowAcc = 0
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local function getBrookRemotes()
+		local rem = ReplicatedStorage:FindFirstChild("Remotes")
+		return rem
+	end
+	local function hasBrookWear()
+		local rem = getBrookRemotes()
+		return rem ~= nil and rem:FindFirstChild("Wear") ~= nil
+	end
+	local function callBrookRemote(name, ...)
+		local rem = getBrookRemotes()
+		if not rem then return false end
+		local r = rem:FindFirstChild(name)
+		if not r then return false end
+		if r:IsA("RemoteFunction") then
+			return pcall(r.InvokeServer, r, ...)
+		elseif r:IsA("RemoteEvent") then
+			return pcall(r.FireServer, r, ...)
 		end
+		return false
+	end
+
+	local win = Library:CreateWindow({
+		Title = "larp hub/baobuonngu",
+		SubTitle = hasBrookWear() and "Brookhaven • TP + Anti + Copy" or "TP + Anti",
+		Size = UDim2.fromOffset(580, 420),
+		ToggleKey = Enum.KeyCode.K,
+		Intro = false,
+		MobileButton = true,
+	})
+	if not win then return end
+	guiRefs.ScreenGui = win.Gui
+	table.insert(connections, win.Gui.Destroying:Connect(function()
+		if scriptActive then pcall(cleanupHub) end
 	end))
 
-	local statusLabel = Instance.new("TextLabel")
-	statusLabel.Size = UDim2.new(0, 185, 0, 28)
-	statusLabel.Position = UDim2.new(1, -304, 0.5, -14)
-	statusLabel.BackgroundColor3 = Color3.fromRGB(20, 24, 36)
-	statusLabel.Text = "Status: Ready"
-	statusLabel.TextColor3 = Color3.fromRGB(162, 232, 196)
-	statusLabel.Font = Enum.Font.GothamMedium
-	statusLabel.TextSize = 11
-	statusLabel.Parent = header
-	Instance.new("UICorner", statusLabel).CornerRadius = UDim.new(0, 8)
-
-	local function makeHeaderBtn(name, text, xOffset, bgColor)
-		local btn = Instance.new("TextButton")
-		btn.Name = name
-		btn.Size = UDim2.new(0, 28, 0, 28)
-		btn.Position = UDim2.new(1, xOffset, 0.5, -14)
-		btn.BackgroundColor3 = bgColor
-		btn.Text = text
-		btn.TextColor3 = Color3.fromRGB(240, 244, 255)
-		btn.Font = Enum.Font.GothamBold
-		btn.TextSize = 14
-		btn.Parent = header
-		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
-		return btn
+	local function notify(msg, kind)
+		pcall(function()
+			win:Notify({
+				Title = "larp hub/baobuonngu",
+				Desc = tostring(msg),
+				Type = kind or "info",
+				Duration = 2.8,
+			})
+		end)
 	end
 
-	local resizeBtn = makeHeaderBtn("ResizeBtn", "⤢", -104, Color3.fromRGB(48, 56, 80))
-	local minBtn = makeHeaderBtn("MinBtn", "-", -70, Color3.fromRGB(48, 56, 80))
-	local closeBtn = makeHeaderBtn("CloseBtn", "×", -36, Color3.fromRGB(172, 54, 88))
+	local tTP = win:CreateTab("TP & Troll", "home")
+	local tAnti = win:CreateTab("Anti", "server")
+	local tCopy = win:CreateTab("Copy Skin", "folder")
+	local tSet = win:CreateTab("Cài đặt", "info")
 
-	local body = Instance.new("Frame")
-	body.Size = UDim2.new(1, -24, 1, -62)
-	body.Position = UDim2.new(0, 12, 0, 54)
-	body.BackgroundTransparency = 1
-	body.Parent = mainFrame
+	-- ===== TAB 1: TP & TROLL =====
+	local tpPlayerMap = {}
+	local targetDD
+	tTP:CreateSection("Mục tiêu")
+	targetDD = tTP:CreateDropdown({
+		Name = "Chọn người chơi",
+		Options = { "Đang tải..." },
+		Callback = function(lbl)
+			local p = tpPlayerMap[lbl]
+			if p and p.Parent then selectedTargetPlayer = p end
+		end,
+	})
 
-	local leftCol = Instance.new("Frame")
-	leftCol.Size = UDim2.new(0.46, -6, 1, 0)
-	leftCol.BackgroundTransparency = 1
-	leftCol.Parent = body
-
-	local targetLabel = Instance.new("TextLabel")
-	targetLabel.Size = UDim2.new(1, -86, 0, 22)
-	targetLabel.BackgroundTransparency = 1
-	targetLabel.Text = "Target: Loading..."
-	targetLabel.TextColor3 = Color3.fromRGB(170, 192, 255)
-	targetLabel.Font = Enum.Font.GothamSemibold
-	targetLabel.TextSize = 12
-	targetLabel.TextXAlignment = Enum.TextXAlignment.Left
-	targetLabel.Parent = leftCol
-
-	local refreshBtn = Instance.new("TextButton")
-	refreshBtn.Size = UDim2.new(0, 80, 0, 24)
-	refreshBtn.Position = UDim2.new(1, -80, 0, -1)
-	refreshBtn.BackgroundColor3 = Color3.fromRGB(45, 52, 74)
-	refreshBtn.Text = "Refresh"
-	refreshBtn.TextColor3 = Color3.fromRGB(230, 236, 255)
-	refreshBtn.Font = Enum.Font.GothamMedium
-	refreshBtn.TextSize = 11
-	refreshBtn.Parent = leftCol
-	Instance.new("UICorner", refreshBtn).CornerRadius = UDim.new(0, 6)
-
-	local playerList = Instance.new("ScrollingFrame")
-	playerList.Size = UDim2.new(1, 0, 1, -148)
-	playerList.Position = UDim2.new(0, 0, 0, 28)
-	playerList.BackgroundColor3 = Color3.fromRGB(14, 17, 25)
-	playerList.BorderSizePixel = 0
-	playerList.ScrollBarThickness = 4
-	playerList.ScrollBarImageColor3 = Color3.fromRGB(98, 134, 255)
-	playerList.Parent = leftCol
-	Instance.new("UICorner", playerList).CornerRadius = UDim.new(0, 10)
-
-	local listLayout = Instance.new("UIListLayout")
-	listLayout.Padding = UDim.new(0, 6)
-	listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	listLayout.Parent = playerList
-
-	local listPad = Instance.new("UIPadding")
-	listPad.PaddingTop = UDim.new(0, 6)
-	listPad.PaddingLeft = UDim.new(0, 6)
-	listPad.PaddingRight = UDim.new(0, 6)
-	listPad.Parent = playerList
-
-	local actionBar = Instance.new("Frame")
-	actionBar.Size = UDim2.new(1, 0, 0, 112)
-	actionBar.Position = UDim2.new(0, 0, 1, -112)
-	actionBar.BackgroundTransparency = 1
-	actionBar.Parent = leftCol
-
-	local tpBtn = Instance.new("TextButton")
-	tpBtn.Size = UDim2.new(0.42, -4, 0, 34)
-	tpBtn.BackgroundColor3 = TP_DEFAULT_COLOR
-	tpBtn.Text = "TP NGAY"
-	tpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	tpBtn.Font = Enum.Font.GothamBold
-	tpBtn.TextSize = 12
-	tpBtn.Parent = actionBar
-	Instance.new("UICorner", tpBtn).CornerRadius = UDim.new(0, 10)
-
-	local viewBtn = Instance.new("TextButton")
-	viewBtn.Size = UDim2.new(0.29, -4, 0, 34)
-	viewBtn.Position = UDim2.new(0.42, 2, 0, 0)
-	viewBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 62)
-	viewBtn.Text = "VIEW: OFF"
-	viewBtn.TextColor3 = Color3.fromRGB(220, 234, 255)
-	viewBtn.Font = Enum.Font.GothamBold
-	viewBtn.TextSize = 11
-	viewBtn.Parent = actionBar
-	Instance.new("UICorner", viewBtn).CornerRadius = UDim.new(0, 10)
-
-	local autoBtn = Instance.new("TextButton")
-	autoBtn.Size = UDim2.new(0.29, -4, 0, 34)
-	autoBtn.Position = UDim2.new(0.71, 4, 0, 0)
-	autoBtn.BackgroundColor3 = Color3.fromRGB(44, 49, 66)
-	autoBtn.Text = "AUTO: OFF"
-	autoBtn.TextColor3 = Color3.fromRGB(210, 218, 240)
-	autoBtn.Font = Enum.Font.GothamBold
-	autoBtn.TextSize = 11
-	autoBtn.Parent = actionBar
-	Instance.new("UICorner", autoBtn).CornerRadius = UDim.new(0, 10)
-
-	local bangBtn = Instance.new("TextButton")
-	bangBtn.Name = "BangButton"
-	bangBtn.Size = UDim2.new(1, 0, 0, 34)
-	bangBtn.Position = UDim2.new(0, 0, 0, 40)
-	bangBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 62)
-	bangBtn.Text = "BANG: OFF"
-	bangBtn.TextColor3 = Color3.fromRGB(240, 224, 255)
-	bangBtn.Font = Enum.Font.GothamBold
-	bangBtn.TextSize = 12
-	bangBtn.Parent = actionBar
-	Instance.new("UICorner", bangBtn).CornerRadius = UDim.new(0, 10)
-
-	local speedRow = Instance.new("Frame")
-	speedRow.Size = UDim2.new(1, 0, 0, 30)
-	speedRow.Position = UDim2.new(0, 0, 0, 80)
-	speedRow.BackgroundTransparency = 1
-	speedRow.Parent = actionBar
-
-	local speedDownBtn = Instance.new("TextButton")
-	speedDownBtn.Size = UDim2.new(0, 36, 1, 0)
-	speedDownBtn.BackgroundColor3 = Color3.fromRGB(48, 56, 80)
-	speedDownBtn.Text = "-"
-	speedDownBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	speedDownBtn.Font = Enum.Font.GothamBold
-	speedDownBtn.TextSize = 16
-	speedDownBtn.Parent = speedRow
-	Instance.new("UICorner", speedDownBtn).CornerRadius = UDim.new(0, 8)
-
-	local speedLabel = Instance.new("TextLabel")
-	speedLabel.Size = UDim2.new(1, -84, 1, 0)
-	speedLabel.Position = UDim2.new(0, 42, 0, 0)
-	speedLabel.BackgroundColor3 = Color3.fromRGB(24, 28, 42)
-	speedLabel.Text = "Bang Speed: " .. tostring(bangSpeed)
-	speedLabel.TextColor3 = Color3.fromRGB(240, 210, 255)
-	speedLabel.Font = Enum.Font.GothamBold
-	speedLabel.TextSize = 11
-	speedLabel.Parent = speedRow
-	Instance.new("UICorner", speedLabel).CornerRadius = UDim.new(0, 8)
-
-	local speedUpBtn = Instance.new("TextButton")
-	speedUpBtn.Size = UDim2.new(0, 36, 1, 0)
-	speedUpBtn.BackgroundColor3 = Color3.fromRGB(48, 56, 80)
-	speedUpBtn.Text = "+"
-	speedUpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	speedUpBtn.Font = Enum.Font.GothamBold
-	speedUpBtn.TextSize = 16
-	speedUpBtn.Position = UDim2.new(1, -36, 0, 0)
-	speedUpBtn.Parent = speedRow
-	Instance.new("UICorner", speedUpBtn).CornerRadius = UDim.new(0, 8)
-
-	local function updateBangSpeed(delta)
-		bangSpeed = math.clamp(bangSpeed + delta, 2, 60)
-		speedLabel.Text = "Bang Speed: " .. tostring(bangSpeed)
-		setTrollStatus("BANG SPEED " .. tostring(bangSpeed))
-	end
-
-	speedDownBtn.MouseButton1Click:Connect(function() updateBangSpeed(-2) end)
-	speedUpBtn.MouseButton1Click:Connect(function() updateBangSpeed(2) end)
-
-	local antiBox = Instance.new("Frame")
-	antiBox.Name = "AntiSection"
-	antiBox.Size = UDim2.new(0.54, -6, 1, 0)
-	antiBox.Position = UDim2.new(0.46, 6, 0, 0)
-	antiBox.BackgroundColor3 = Color3.fromRGB(21, 25, 38)
-	antiBox.BorderSizePixel = 0
-	antiBox.Parent = body
-	Instance.new("UICorner", antiBox).CornerRadius = UDim.new(0, 12)
-
-	local antiStroke = Instance.new("UIStroke")
-	antiStroke.Color = Color3.fromRGB(235, 148, 72)
-	antiStroke.Thickness = 1
-	antiStroke.Transparency = 0.45
-	antiStroke.Parent = antiBox
-
-	local antiTitle = Instance.new("TextLabel")
-	antiTitle.Size = UDim2.new(1, -16, 0, 26)
-	antiTitle.Position = UDim2.new(0, 12, 0, 6)
-	antiTitle.BackgroundTransparency = 1
-	antiTitle.Text = "🛡 ANTI"
-	antiTitle.TextColor3 = Color3.fromRGB(255, 198, 122)
-	antiTitle.Font = Enum.Font.GothamBold
-	antiTitle.TextSize = 13
-	antiTitle.TextXAlignment = Enum.TextXAlignment.Left
-	antiTitle.Parent = antiBox
-
-	local antiGrid = Instance.new("ScrollingFrame")
-	antiGrid.Size = UDim2.new(1, -20, 1, -40)
-	antiGrid.Position = UDim2.new(0, 10, 0, 34)
-	antiGrid.BackgroundTransparency = 1
-	antiGrid.BorderSizePixel = 0
-	antiGrid.ScrollBarThickness = 4
-	antiGrid.CanvasSize = UDim2.new(0, 0, 0, 290)
-	antiGrid.Parent = antiBox
-
-	local gridLayout = Instance.new("UIGridLayout")
-	gridLayout.CellSize = UDim2.new(0.5, -5, 0, 56)
-	gridLayout.CellPadding = UDim2.new(0, 10, 0, 10)
-	gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	gridLayout.Parent = antiGrid
-
-	local function makeAntiBtn(name, text, order)
-		local btn = Instance.new("TextButton")
-		btn.Name = name
-		btn.LayoutOrder = order
-		btn.BackgroundColor3 = Color3.fromRGB(40, 45, 62)
-		btn.Text = text
-		btn.TextColor3 = Color3.fromRGB(235, 240, 255)
-		btn.Font = Enum.Font.GothamBold
-		btn.TextSize = 11
-		btn.TextWrapped = true
-		btn.Parent = antiGrid
-		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
-		return btn
-	end
-
-	local antiFlingBtn = makeAntiBtn("AntiFling", "ANTI FLING: OFF", 1)
-	local antiSitBtn = makeAntiBtn("AntiSit", "ANTI SIT: OFF", 2)
-	local antiFlingDoorBtn = makeAntiBtn("AntiFlingDoor", "ANTI FLING DOOR: OFF", 3)
-	local antiBangBtn = makeAntiBtn("AntiBang", "ANTI BANG: OFF", 4)
-	local antiKillBtn = makeAntiBtn("AntiKill", "ANTI KILL: OFF", 5)
-	local antiBallBtn = makeAntiBtn("AntiBall", "ANTI BALL: OFF", 6)
-	local antiItemBtn = makeAntiBtn("AntiItem", "ANTI ITEM: OFF", 7)
-	local antiIceBtn = makeAntiBtn("AntiIce", "ANTI ICE: OFF", 8)
-
-	guiRefs = {
-		ScreenGui = screenGui,
-		ToggleCircle = toggleCircle,
-		MainFrame = mainFrame,
-		Body = body,
-		TargetLabel = targetLabel,
-		PlayerList = playerList,
-		TpButton = tpBtn,
-		ViewButton = viewBtn,
-		AutoButton = autoBtn,
-		BangButton = bangBtn,
-		AntiFlingButton = antiFlingBtn,
-		AntiSitButton = antiSitBtn,
-		AntiFlingDoorButton = antiFlingDoorBtn,
-		AntiBangButton = antiBangBtn,
-		AntiKillButton = antiKillBtn,
-		AntiBallButton = antiBallBtn,
-		AntiItemButton = antiItemBtn,
-		AntiIceButton = antiIceBtn,
-		StatusLabel = statusLabel
-	}
-
-	local menuVisible = true
-	local function setMenuVisible(state)
-		menuVisible = state
-		mainFrame.Visible = state
-		toggleCircle.BackgroundColor3 = state and Color3.fromRGB(58, 96, 214) or Color3.fromRGB(28, 33, 52)
-	end
-
-	makeDraggable(toggleCircle, toggleCircle, function() setMenuVisible(not menuVisible) end)
-	makeDraggable(header, mainFrame)
-
-	local minimized, expanded = false, true
-	local function applyWindowSize()
-		local targetW = expanded and normalWidth or compactWidth
-		local targetH = minimized and 48 or (expanded and normalHeight or compactHeight)
-		body.Visible = not minimized
-		minBtn.Text = minimized and "+" or "-"
-		resizeBtn.Text = expanded and "⤢" or "⤡"
-		statusLabel.Visible = expanded and not minimized
-		TweenService:Create(mainFrame, WINDOW_TWEEN, { Size = UDim2.new(0, targetW, 0, targetH) }):Play()
-	end
-
-	resizeBtn.MouseButton1Click:Connect(function() minimized = false expanded = not expanded applyWindowSize() end)
-	minBtn.MouseButton1Click:Connect(function() minimized = not minimized applyWindowSize() end)
-	closeBtn.MouseButton1Click:Connect(function()
-		cleanupHub()
-		if _G.__TpAntiHubCleanup == cleanupHub then _G.__TpAntiHubCleanup = nil end
-	end)
-
-	refreshBtn.MouseButton1Click:Connect(function() refreshTargets() setTrollStatus("REFRESHED") end)
-	tpBtn.MouseButton1Click:Connect(function() teleportToTargetOnce() end)
-	viewBtn.MouseButton1Click:Connect(function() setViewEnabled(not viewTargetEnabled) end)
-	autoBtn.MouseButton1Click:Connect(function()
-		autoTpEnabled = not autoTpEnabled
-		styleToggleButton(autoBtn, autoTpEnabled, "AUTO: ON", "AUTO: OFF", Color3.fromRGB(46, 168, 108))
-		setTrollStatus(autoTpEnabled and "AUTO TP ON" or "AUTO TP OFF")
-	end)
-	bangBtn.MouseButton1Click:Connect(function() setBangEnabled(not bangEnabled) end)
-
-	antiFlingBtn.MouseButton1Click:Connect(function()
-		antiFlingEnabled = not antiFlingEnabled
-		styleToggleButton(antiFlingBtn, antiFlingEnabled, "ANTI FLING: ON", "ANTI FLING: OFF", Color3.fromRGB(232, 96, 62))
-		if antiFlingEnabled then
-			local char = player.Character
-			bindAntiFlingEvents(char)
-			runSpatialAntiScan(char, getRootPart(char))
-			setTrollStatus("ANTI FLING ON")
-		else
-			restoreAntiFling()
-			setTrollStatus("ANTI FLING OFF")
-		end
-	end)
-
-	antiSitBtn.MouseButton1Click:Connect(function()
-		antiSitEnabled = not antiSitEnabled
-		styleToggleButton(antiSitBtn, antiSitEnabled, "ANTI SIT: ON", "ANTI SIT: OFF", Color3.fromRGB(224, 134, 52))
-		setTrollStatus(antiSitEnabled and "ANTI SIT ON" or "ANTI SIT OFF")
-	end)
-
-	antiFlingDoorBtn.MouseButton1Click:Connect(function()
-		antiFlingDoorEnabled = not antiFlingDoorEnabled
-		styleToggleButton(antiFlingDoorBtn, antiFlingDoorEnabled, "ANTI FLING DOOR: ON", "ANTI FLING DOOR: OFF", Color3.fromRGB(214, 72, 72))
-		if antiFlingDoorEnabled then
-			local char = player.Character
-			bindAntiDoorEvents(char)
-			runSpatialAntiScan(char, getRootPart(char))
-			setTrollStatus("ANTI FLING DOOR ON")
-		else
-			restoreAntiFlingDoor()
-			setTrollStatus("ANTI FLING DOOR OFF")
-		end
-	end)
-
-	antiBangBtn.MouseButton1Click:Connect(function()
-		antiBangEnabled = not antiBangEnabled
-		styleToggleButton(antiBangBtn, antiBangEnabled, "ANTI BANG: ON", "ANTI BANG: OFF", Color3.fromRGB(130, 88, 224))
-		if antiBangEnabled then
-			bindAntiBangEvents(player.Character)
-			setTrollStatus("ANTI BANG ON")
-		else
-			disconnectAntiBang()
-			setTrollStatus("ANTI BANG OFF")
-		end
-	end)
-
-	antiKillBtn.MouseButton1Click:Connect(function()
-		antiKillEnabled = not antiKillEnabled
-		styleToggleButton(antiKillBtn, antiKillEnabled, "ANTI KILL: ON", "ANTI KILL: OFF", Color3.fromRGB(220, 62, 108))
-		if antiKillEnabled then
-			bindAntiKillEvents(player.Character)
-			applyAntiKill(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
-			setTrollStatus("ANTI KILL ON")
-		else
-			disconnectAntiKill()
-			setTrollStatus("ANTI KILL OFF")
-		end
-	end)
-
-	antiBallBtn.MouseButton1Click:Connect(function()
-		antiBallEnabled = not antiBallEnabled
-		styleToggleButton(antiBallBtn, antiBallEnabled, "ANTI BALL: ON", "ANTI BALL: OFF", Color3.fromRGB(186, 76, 146))
-		if antiBallEnabled then
-			local char = player.Character
-			bindAntiBallEvents(char)
-			runSpatialAntiScan(char, getRootPart(char))
-			setTrollStatus("ANTI BALL ON")
-		else
-			restoreAntiBall()
-			setTrollStatus("ANTI BALL OFF")
-		end
-	end)
-
-	antiItemBtn.MouseButton1Click:Connect(function()
-		antiItemEnabled = not antiItemEnabled
-		styleToggleButton(antiItemBtn, antiItemEnabled, "ANTI ITEM: ON", "ANTI ITEM: OFF", Color3.fromRGB(52, 166, 152))
-		if antiItemEnabled then
-			local char = player.Character
-			runSpatialAntiScan(char, getRootPart(char))
-			setTrollStatus("ANTI ITEM ON")
-		else
-			restoreAntiItem()
-			setTrollStatus("ANTI ITEM OFF")
-		end
-	end)
-
-	antiIceBtn.MouseButton1Click:Connect(function()
-		antiIceEnabled = not antiIceEnabled
-		styleToggleButton(antiIceBtn, antiIceEnabled, "ANTI ICE: ON", "ANTI ICE: OFF", Color3.fromRGB(72, 185, 225))
-		if antiIceEnabled then
-			local char = player.Character
-			applyAntiIce(char, char and char:FindFirstChildOfClass("Humanoid"), getRootPart(char), 0.2)
-			setTrollStatus("ANTI ICE ON")
-		else
-			restoreAntiIce()
-			setTrollStatus("ANTI ICE OFF")
-		end
-	end)
-
-	table.insert(connections, Players.PlayerAdded:Connect(refreshTargets))
-	table.insert(connections, Players.PlayerRemoving:Connect(function(plr)
-		bangData[plr] = nil
-		if plr == selectedTargetPlayer then
-			if viewTargetEnabled then setViewEnabled(false) end
-			if bangEnabled then setBangEnabled(false) end
-		end
-		refreshTargets()
-	end))
-
-	table.insert(connections, player.CharacterAdded:Connect(function(char)
-		lastCharacterRef = char
-		refreshPlayerCharCache()
-		table.clear(bangData)
-		if isAntiBangVoidActive then
-			restoreAntiBangVoidState(nil, savedBangCamSubject)
-			savedBangCamSubject = nil
-			isAntiBangVoidActive = false
-		end
-		task.wait(0.25)
+	refreshTargets = function()
 		if not scriptActive then return end
+		table.clear(tpPlayerMap)
+		local opts = {}
+		local list = Players:GetPlayers()
+		table.sort(list, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
+		for _, p in ipairs(list) do
+			if p ~= player then
+				local lbl = p.DisplayName .. " @" .. p.Name
+				tpPlayerMap[lbl] = p
+				table.insert(opts, lbl)
+			end
+		end
+		if #opts == 0 then opts = { "Không có ai khác" } end
+		targetDD:Refresh(opts, true)
+		if selectedTargetPlayer and not selectedTargetPlayer.Parent then
+			selectedTargetPlayer = nil
+		end
+	end
+
+	tTP:CreateButton({ Name = "Làm mới danh sách", Callback = refreshTargets })
+	tTP:CreateSection("Hành động")
+	local tpBtnApi
+	tpBtnApi = tTP:CreateButton({
+		Name = "TP tới mục tiêu",
+		Callback = function()
+			teleportToTargetOnce()
+		end,
+	})
+	guiRefs.TpBtn = {
+		Text = "TP tới mục tiêu",
+		BackgroundColor3 = Color3.fromRGB(0, 0, 0),
+	}
+	tTP:CreateToggle({
+		Name = "Auto TP",
+		Default = false,
+		Callback = function(v)
+			autoTpEnabled = v
+			notify(v and "Đã bật Auto TP" or "Đã tắt Auto TP", v and "success" or "info")
+		end,
+	})
+	tTP:CreateToggle({
+		Name = "View Target (Soi camera)",
+		Default = false,
+		Callback = function(v)
+			setViewEnabled(v)
+		end,
+	})
+	tTP:CreateToggle({
+		Name = "Bang",
+		Default = false,
+		Callback = function(v)
+			setBangEnabled(v)
+		end,
+	})
+	tTP:CreateSlider({
+		Name = "Bang Speed",
+		Min = 1,
+		Max = 40,
+		Default = bangSpeed,
+		Increment = 1,
+		Callback = function(v)
+			bangSpeed = tonumber(v) or 12
+		end,
+	})
+
+	-- ===== TAB 2: ANTI (GIỮ NGUYÊN 100% LOGIC HOANGBACKVN) =====
+	tAnti:CreateSection("Chống phá (Brookhaven)")
+	local antiToggles = {}
+	antiToggles.sit = tAnti:CreateToggle({
+		Name = "Anti Sit (Khóa ngồi hoàn toàn)",
+		Default = false,
+		Callback = function(v)
+			antiSitEnabled = v
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if v then
+				if hum then applyAntiSit(char, hum) end
+				notify("Đã bật Anti Sit (không thể ngồi)", "success")
+			else
+				restoreSeatState()
+				notify("Đã tắt Anti Sit", "info")
+			end
+		end,
+	})
+	antiToggles.fling = tAnti:CreateToggle({
+		Name = "Anti Fling",
+		Default = false,
+		Callback = function(v)
+			antiFlingEnabled = v
+			if v then
+				if player.Character then bindAntiFlingEvents(player.Character) end
+			else
+				restoreAntiFling()
+			end
+		end,
+	})
+	antiToggles.door = tAnti:CreateToggle({
+		Name = "Anti Fling Door",
+		Default = false,
+		Callback = function(v)
+			antiFlingDoorEnabled = v
+			if v then
+				if player.Character then bindAntiDoorEvents(player.Character) end
+			else
+				restoreAntiFlingDoor()
+			end
+		end,
+	})
+	antiToggles.ball = tAnti:CreateToggle({
+		Name = "Anti Ball",
+		Default = false,
+		Callback = function(v)
+			antiBallEnabled = v
+			if v then
+				if player.Character then bindAntiBallEvents(player.Character) end
+			else
+				restoreAntiBall()
+			end
+		end,
+	})
+	antiToggles.item = tAnti:CreateToggle({
+		Name = "Anti Item",
+		Default = false,
+		Callback = function(v)
+			antiItemEnabled = v
+			if not v then restoreAntiItem() end
+		end,
+	})
+	antiToggles.ice = tAnti:CreateToggle({
+		Name = "Anti Ice",
+		Default = false,
+		Callback = function(v)
+			antiIceEnabled = v
+			if not v then restoreAntiIce() end
+		end,
+	})
+	antiToggles.bang = tAnti:CreateToggle({
+		Name = "Anti Bang (Void dodge)",
+		Default = false,
+		Callback = function(v)
+			antiBangEnabled = v
+			if v then
+				if player.Character then bindAntiBangEvents(player.Character) end
+			else
+				disconnectAntiBang()
+			end
+		end,
+	})
+	antiToggles.kill = tAnti:CreateToggle({
+		Name = "Anti Kill",
+		Default = false,
+		Callback = function(v)
+			antiKillEnabled = v
+			if v then
+				if player.Character then bindAntiKillEvents(player.Character) end
+			else
+				disconnectAntiKill()
+			end
+		end,
+	})
+	tAnti:CreateButton({
+		Name = "Tắt hết Anti",
+		Danger = true,
+		Callback = function()
+			for _, api in pairs(antiToggles) do
+				pcall(function() api:Set(false) end)
+			end
+			restoreAllCollisionCache()
+			restoreSeatState()
+			notify("Đã tắt tất cả Anti", "info")
+		end,
+	})
+
+	-- ===== TAB 3: COPY SKIN 100% BROOKHAVEN =====
+	local WEAR_DELAY = 0.45
+	local ACC_DELAY = 0.85
+	local MAX_ROUNDS = 5
+	local MAX_TRY_PER_ITEM = 3
+	local BODY_KEYS = { "Torso", "RightArm", "LeftArm", "RightLeg", "LeftLeg", "Head" }
+	local CLOTH_KEYS = { "Shirt", "Pants", "GraphicTShirt", "Face" }
+	local ANIM_KEYS = { "IdleAnimation", "WalkAnimation", "RunAnimation", "JumpAnimation", "FallAnimation", "ClimbAnimation", "SwimAnimation", "MoodAnimation" }
+	local copyOpts = { body = true, clothes = true, accs = true, anims = true, color = true }
+	local copyBusy = false
+	local copyTarget = nil
+	local copyPlayerMap = {}
+	local copyStatusLbl
+
+	local function setCopyStatus(msg, kind)
+		if copyStatusLbl then copyStatusLbl:Set("Trạng thái: " .. tostring(msg)) end
+		if kind then notify(msg, kind) end
+	end
+
+	local function readSnap(plr)
+		local char = plr and plr.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not hum then return nil end
+		local ok, d = pcall(hum.GetAppliedDescription, hum)
+		if not ok or not d then return nil end
+		local accs = {}
+		local okA, list = pcall(d.GetAccessories, d, true)
+		if okA and type(list) == "table" then
+			for _, a in ipairs(list) do
+				local id = tonumber(a.AssetId)
+				if id and id ~= 0 then accs[id] = true end
+			end
+		end
+		local body, clothes, anims = {}, {}, {}
+		for i, k in ipairs(BODY_KEYS) do body[i] = tonumber(d[k]) or 0 end
+		for _, k in ipairs(CLOTH_KEYS) do clothes[k] = tonumber(d[k]) or 0 end
+		for _, k in ipairs(ANIM_KEYS) do anims[k] = tonumber(d[k]) or 0 end
+		local color
+		local bc = char:FindFirstChild("Body Colors")
+		if bc then
+			color = bc.HeadColor.Name
+		else
+			local okC, brick = pcall(BrickColor.new, d.HeadColor)
+			color = okC and brick.Name or nil
+		end
+		return { accs = accs, body = body, clothes = clothes, anims = anims, color = color }
+	end
+
+	local function snapSig(s)
+		local ids = {}
+		for id in pairs(s.accs) do ids[#ids + 1] = id end
+		table.sort(ids)
+		local parts = { table.concat(ids, ","), table.concat(s.body, ","), tostring(s.color or "") }
+		for _, k in ipairs(CLOTH_KEYS) do parts[#parts + 1] = tostring(s.clothes[k]) end
+		for _, k in ipairs(ANIM_KEYS) do parts[#parts + 1] = tostring(s.anims[k]) end
+		return table.concat(parts, "|")
+	end
+
+	local function waitSettledBrook(limit)
+		local t0, last, stable = os.clock(), nil, 0
+		while scriptActive and os.clock() - t0 < (limit or 6) do
+			local s = readSnap(player)
+			if s then
+				local sg = snapSig(s)
+				if sg == last then
+					stable += 1
+					if stable >= 2 then return s end
+				else
+					last, stable = sg, 0
+				end
+			end
+			task.wait(0.35)
+		end
+		return readSnap(player)
+	end
+
+	local function sortedKeysMap(map)
+		local out = {}
+		for k in pairs(map) do out[#out + 1] = k end
+		table.sort(out)
+		return out
+	end
+
+	local function copySkinBrookhaven(targetPlr)
+		if copyBusy then setCopyStatus("Đang copy, đợi xong đã...", "warning") return end
+		if not hasBrookWear() then setCopyStatus("Game này không có Remotes.Wear (chỉ Brookhaven)", "error") return end
+		if not targetPlr or not targetPlr.Parent then setCopyStatus("Chưa chọn người chơi", "warning") return end
+
+		copyBusy = true
+		task.spawn(function()
+			local tries = {}
+			for round = 1, MAX_ROUNDS + 1 do
+				if not scriptActive then copyBusy = false; return end
+				local target = readSnap(targetPlr)
+				if not target then
+					setCopyStatus("Không đọc được avatar của " .. targetPlr.DisplayName, "error")
+					copyBusy = false
+					return
+				end
+				local mine = waitSettledBrook(6)
+				if not mine then
+					setCopyStatus("Không đọc được avatar của bạn", "error")
+					copyBusy = false
+					return
+				end
+
+				local acts = {}
+				if copyOpts.body then
+					for i, k in ipairs(BODY_KEYS) do
+						local want, cur = target.body[i], mine.body[i]
+						if want ~= cur then
+							table.insert(acts, { key = "body:" .. k, id = (want ~= 0) and want or cur, delay = WEAR_DELAY })
+						end
+					end
+				end
+				if copyOpts.accs then
+					for _, id in ipairs(sortedKeysMap(mine.accs)) do
+						if not target.accs[id] then
+							table.insert(acts, { key = "xacc:" .. id, id = id, delay = ACC_DELAY })
+						end
+					end
+				end
+				if copyOpts.clothes then
+					for _, k in ipairs(CLOTH_KEYS) do
+						local want, cur = target.clothes[k], mine.clothes[k]
+						if want ~= cur then
+							table.insert(acts, { key = "cloth:" .. k, id = (want ~= 0) and want or cur, delay = WEAR_DELAY })
+						end
+					end
+				end
+				if copyOpts.accs then
+					for _, id in ipairs(sortedKeysMap(target.accs)) do
+						if not mine.accs[id] then
+							table.insert(acts, { key = "acc:" .. id, id = id, delay = ACC_DELAY })
+						end
+					end
+				end
+				if copyOpts.anims then
+					for _, k in ipairs(ANIM_KEYS) do
+						local want = target.anims[k]
+						if want ~= 0 and mine.anims[k] ~= want then
+							table.insert(acts, { key = "anim:" .. k, id = want, delay = WEAR_DELAY })
+						end
+					end
+				end
+				if copyOpts.color and target.color and mine.color ~= target.color then
+					table.insert(acts, { key = "color:skin", color = target.color, delay = 0.4 })
+				end
+
+				if #acts == 0 then
+					setCopyStatus(("Khớp 100%% với %s (lượt %d)"):format(targetPlr.DisplayName, round), "success")
+					copyBusy = false
+					return
+				end
+				if round > MAX_ROUNDS then
+					setCopyStatus(("Chưa khớp hết (%d mục còn lệch)"):format(#acts), "warning")
+					copyBusy = false
+					return
+				end
+
+				setCopyStatus(("Lượt %d/%d: đang đồng bộ %d mục..."):format(round, MAX_ROUNDS, #acts))
+				local attempted = 0
+				for _, a in ipairs(acts) do
+					if not scriptActive then copyBusy = false; return end
+					tries[a.key] = (tries[a.key] or 0) + 1
+					if tries[a.key] <= MAX_TRY_PER_ITEM then
+						attempted += 1
+						if a.color then
+							callBrookRemote("ChangeBodyColor", a.color)
+						else
+							callBrookRemote("Wear", a.id)
+						end
+						task.wait(a.delay)
+					end
+				end
+				if attempted == 0 then
+					setCopyStatus(("Hết lượt thử (%d mục còn lệch)"):format(#acts), "warning")
+					copyBusy = false
+					return
+				end
+				task.wait(0.4)
+			end
+			copyBusy = false
+		end)
+	end
+
+	tCopy:CreateSection("Copy Skin (Brookhaven)")
+	local copyDD = tCopy:CreateDropdown({
+		Name = "Chọn người chơi trong server",
+		Options = { "Đang tải..." },
+		Callback = function(lbl)
+			local p = copyPlayerMap[lbl]
+			if p and p.Parent then copyTarget = p end
+		end,
+	})
+	local function refreshCopyPlayers()
+		if not scriptActive then return end
+		table.clear(copyPlayerMap)
+		local opts = {}
+		local list = Players:GetPlayers()
+		table.sort(list, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
+		for _, p in ipairs(list) do
+			if p ~= player then
+				local lbl = p.DisplayName .. " @" .. p.Name
+				copyPlayerMap[lbl] = p
+				table.insert(opts, lbl)
+			end
+		end
+		if #opts == 0 then opts = { "Không có ai khác" } end
+		copyDD:Refresh(opts, true)
+		if copyTarget and not copyTarget.Parent then copyTarget = nil end
+	end
+	tCopy:CreateButton({ Name = "Làm mới danh sách", Callback = refreshCopyPlayers })
+
+	tCopy:CreateSection("Chọn phần cần copy")
+	tCopy:CreateToggle({ Name = "Body (thân, tay, chân, đầu)", Default = true, Callback = function(v) copyOpts.body = v end })
+	tCopy:CreateToggle({ Name = "Áo, quần, T-Shirt, mặt", Default = true, Callback = function(v) copyOpts.clothes = v end })
+	tCopy:CreateToggle({ Name = "Phụ kiện (tóc, mũ, ...)", Default = true, Callback = function(v) copyOpts.accs = v end })
+	tCopy:CreateToggle({ Name = "Animation", Default = true, Callback = function(v) copyOpts.anims = v end })
+	tCopy:CreateToggle({ Name = "Màu da", Default = true, Callback = function(v) copyOpts.color = v end })
+	tCopy:CreateButton({
+		Name = "COPY SKIN",
+		Callback = function() copySkinBrookhaven(copyTarget) end,
+	})
+	copyStatusLbl = tCopy:CreateLabel("Trạng thái: Sẵn sàng")
+
+	-- ===== TAB 4: CÀI ĐẶT =====
+	tSet:CreateSection("Điều khiển")
+	tSet:CreateButton({
+		Name = "Khôi phục camera & va chạm",
+		Callback = function()
+			resetCameraToSelf()
+			restoreAllCollisionCache()
+			restoreSeatState()
+			notify("Đã khôi phục", "success")
+		end,
+	})
+	tSet:CreateButton({
+		Name = "Đóng script",
+		Danger = true,
+		Callback = function()
+			pcall(cleanupHub)
+		end,
+	})
+
+	table.insert(connections, Players.PlayerAdded:Connect(function()
+		task.defer(refreshTargets)
+		task.defer(refreshCopyPlayers)
+		refreshPlayerCharCache()
+	end))
+	table.insert(connections, Players.PlayerRemoving:Connect(function()
+		task.defer(refreshTargets)
+		task.defer(refreshCopyPlayers)
+		refreshPlayerCharCache()
+	end))
+	table.insert(connections, player.CharacterAdded:Connect(function(char)
+		task.wait(0.25)
+		refreshPlayerCharCache()
 		if antiFlingEnabled then bindAntiFlingEvents(char) end
 		if antiFlingDoorEnabled then bindAntiDoorEvents(char) end
 		if antiBangEnabled then bindAntiBangEvents(char) end
 		if antiKillEnabled then bindAntiKillEvents(char) end
 		if antiBallEnabled then bindAntiBallEvents(char) end
-		if antiIceEnabled then applyAntiIce(char, char:FindFirstChildOfClass("Humanoid"), getRootPart(char), 0.2) end
-		if antiItemEnabled or antiFlingEnabled or antiFlingDoorEnabled or antiBallEnabled then
-			runSpatialAntiScan(char, getRootPart(char))
+		if antiSitEnabled then
+			local h = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 4)
+			if h then applyAntiSit(char, h) end
 		end
 		if not viewTargetEnabled then resetCameraToSelf() end
 	end))
 
 	refreshTargets()
+	refreshCopyPlayers()
 end
+
 
 buildMenu()
 
